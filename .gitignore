@@ -1,0 +1,36 @@
+# Local archives, credentials, deployment files and handoff notes.
+/local/
+/Temp/
+HANDOFF.md
+AGENTS.md
+.codex/
+account*.txt
+passowrd*.txt
+password*.txt
+ssh*.txt
+key.txt
+*.rdp
+.env
+.env.*
+!.env.example
+
+# Bridge configuration and learning data are generated on each machine.
+bridge.json
+bridge-config.json
+state/
+*.log
+
+# Build output, temporary test files and language/editor caches.
+/dist/
+/.tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+/screen-viewer-error.txt

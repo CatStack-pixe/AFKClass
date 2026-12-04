@@ -1,0 +1,69 @@
+# AFKClass
+
+用于学习通课程页面的 Chrome / Edge 扩展，当前版本 **0.3.36**。
+
+扩展负责视频与音频的播放接续、暂停恢复和章节导航。章节测验留给用户手动完成；可选的本地 Python 桥接服务提供视频文字提取及随堂题辅助。
+
+## 安装
+
+1. 下载仓库，或克隆到本地。
+2. 在浏览器扩展管理页启用开发者模式，选择“加载已解压的扩展”。
+3. 选择仓库里的 `extension/` 目录。
+4. 打开课程学习页。页面左下角的“停止”“继续”控制播放接续。
+
+更新源码后，在扩展管理页重新加载扩展，再刷新课程标签页。
+
+扩展无需前端构建或 npm 依赖。基础播放功能可以独立运行；AI 与 OCR 功能需要额外启动 [本地桥接服务](docs/bridge.md)。
+
+## 当前行为
+
+- 按页面任务顺序处理视频和音频，并持续重试普通暂停、卡顿和慢加载。
+- 已接手的视频会播放到真实结束；进入页面前已完成的视频不会被自动重播。
+- 视频真实结束后，最多等待平台完成回执 15 秒。回执迟到时，仅对具有明确任务编号的这条视频记录本轮继续状态，平台原始进度与完成标记保持原样。
+- 章节测验与章节作业保留手动处理，播放导航继续寻找后续视频。
+- 默认保留视频随堂题处理，关闭自动跨课程切换。具体开关见 [配置说明](docs/configuration.md)。
+
+## 目录结构
+
+```text
+extension/                 浏览器直接加载的扩展源码
+bridge/                    可选本地服务、答案校验和视频文字提取
+tests/
+  javascript/              扩展与导航回归测试
+  python/                  桥接、证据存储与答案校验测试
+scripts/
+  test.py                  从仓库根目录运行测试
+  package_extension.py     生成不含机器凭据的扩展压缩包
+docs/                      架构、配置、桥接与版本说明
+requirements-dev.txt       Python 测试依赖
+requirements-ocr.txt        可选 OCR 依赖
+pyproject.toml             Python 测试配置
+```
+
+`local/`、`HANDOFF.md`、桥接令牌与 `state/` 运行数据均被 Git 忽略。
+
+## 测试与打包
+
+需要 Python 3.12+ 和支持 `node:test` 的 Node.js；本项目当前回归环境使用 Node.js 24。
+
+```console
+python -m pip install -r requirements-dev.txt
+python scripts/test.py
+python scripts/package_extension.py
+```
+
+单独运行扩展测试：
+
+```console
+python scripts/test.py --javascript
+```
+
+压缩包生成到 `dist/AFKClass-0.3.36.zip`，可直接解压后加载。打包器根据扩展文件清单收集 12 个公开文件，并验证清单与文件哈希；本机生成的 `bridge-config.json` 始终排除。
+
+## 文档与来源
+
+- [模块结构](docs/architecture.md)
+- [配置说明](docs/configuration.md)
+- [本地桥接服务](docs/bridge.md)
+- [版本记录](docs/changelog.md)
+- [第三方来源说明](THIRD_PARTY_NOTICES.md)

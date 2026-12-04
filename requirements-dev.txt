@@ -1,0 +1,4 @@
+pytest
+certifi
+numpy
+opencv-python-headless
