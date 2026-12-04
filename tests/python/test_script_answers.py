@@ -254,5 +254,37 @@ class ScriptAnswersTests(unittest.TestCase):
         self.assertIs(persisted["conflict"], True)
 
 
+class CanonicalQuestionKeyTests(unittest.TestCase):
+    """Formatting drift must not cost a question its already reviewed answer."""
+
+    def test_fullwidth_and_cjk_spacing_share_one_key(self):
+        base = question()
+        variant = copy.deepcopy(base)
+        variant["stem"] = "哪项描述符合本章的ＴＣＰ定义？"
+        variant["options"][0]["text"] = "提供可靠的、面向连接的传输" + chr(0x00A0)
+        self.assertEqual(question_key(base), question_key(variant))
+
+    def test_signs_stay_significant(self):
+        base = question()
+        base["stem"] = "计算 -2 的绝对值"
+        variant = copy.deepcopy(base)
+        variant["stem"] = "计算 2 的绝对值"
+        self.assertNotEqual(question_key(base), question_key(variant))
+
+    def test_digit_spacing_stays_significant(self):
+        base = question()
+        base["stem"] = "计算 1 2 的和"
+        variant = copy.deepcopy(base)
+        variant["stem"] = "计算 12 的和"
+        self.assertNotEqual(question_key(base), question_key(variant))
+
+    def test_case_stays_significant(self):
+        base = question()
+        base["stem"] = "本章的 TCP 定义"
+        variant = copy.deepcopy(base)
+        variant["stem"] = "本章的 tcp 定义"
+        self.assertNotEqual(question_key(base), question_key(variant))
+
+
 if __name__ == "__main__":
     unittest.main()
