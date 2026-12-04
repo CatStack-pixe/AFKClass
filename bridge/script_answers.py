@@ -4,14 +4,38 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 
 from confidence_gate import validate_pair
 
 
+# Full-width forms carry no meaning a reviewer would disagree about.
+_WIDTH = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
+for _space in (0x00A0, 0x2007, 0x202F, 0x3000):
+    _WIDTH[_space] = 0x20
+for _invisible in (0x00AD, 0x200B, 0x2060, 0xFEFF):
+    _WIDTH[_invisible] = None
+
+# Space between Chinese characters is a rendering artefact, not content; the
+# same space next to a digit or a sign can change what the question asks.
+_CJK = ("\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff"
+        "\uf900-\ufaff\ufe30-\ufe4f\U00020000-\U0002ffff")
+_CJK_GAP = re.compile("(?<=[" + _CJK + "]) +| +(?=[" + _CJK + "])")
+
+
+def canonical_text(value):
+    """Fold typographic drift, keeping signs, grouping, case and wording."""
+    if not isinstance(value, str):
+        return value
+    return _CJK_GAP.sub("", " ".join(value.translate(_WIDTH).split()))
+
+
 def question_key(question):
-    data = {key: question[key] for key in
-            ("type", "stem", "context", "complete", "images")}
-    data["options"] = [option["text"] for option in question["options"]]
+    data = {key: canonical_text(question[key]) for key in
+            ("type", "stem", "context")}
+    data["complete"] = question["complete"]
+    data["images"] = question["images"]
+    data["options"] = [canonical_text(option["text"]) for option in question["options"]]
     # Unknown course scope must not permit cross-question reuse.
     data["scope"] = question.get("scope") or ("question:" + question["id"])
     if "lecture" in question:

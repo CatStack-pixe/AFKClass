@@ -24,11 +24,30 @@ PUBLIC_FILES = (
 )
 
 
+CORE_VERSION = re.compile(r"^// @version\s+(\S+)\s*$", re.MULTILINE)
+CORE_CONSTANT = re.compile(r"^\s*const SCRIPT_VERSION = '([^']+)'", re.MULTILINE)
+
+
+def verify_core_versions(extension):
+    """The UserScript banner and the in-page constant are synced by hand."""
+    text = (Path(extension) / "playback.js").read_text(encoding="utf-8")
+    metadata = CORE_VERSION.search(text)
+    constant = CORE_CONSTANT.search(text)
+    if metadata is None or constant is None:
+        raise ValueError("playback.js core version markers missing")
+    if metadata.group(1) != constant.group(1):
+        raise ValueError(
+            f"playback.js @version {metadata.group(1)} differs from "
+            f"SCRIPT_VERSION {constant.group(1)}"
+        )
+
+
 def main():
     manifest = json.loads((EXTENSION / "manifest.json").read_text(encoding="utf-8"))
     version = manifest["version"]
     if not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
         raise ValueError("Unexpected extension version")
+    verify_core_versions(EXTENSION)
     referenced = {manifest["background"]["service_worker"], "manifest.json"}
     for entry in manifest["content_scripts"]:
         referenced.update(entry["js"])

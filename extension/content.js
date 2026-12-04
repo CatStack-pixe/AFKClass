@@ -115,6 +115,33 @@
         visible(node) && getComputedStyle(node).backgroundImage !== "none");
   }
 
+  // Cipher fonts (e.g. cxsecret) remap glyphs into a private-use block: the
+  // bytes look like text but carry no meaning to anything that reads the DOM.
+  const PRIVATE_USE = /[\u{E000}-\u{F8FF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
+
+  function obfuscatedText(value) {
+    return typeof value === "string" && PRIVATE_USE.test(value);
+  }
+
+  function obfuscatedFont(element) {
+    try {
+      return getComputedStyle(element).fontFamily.toLowerCase().includes("cxsecret");
+    } catch {
+      return false;
+    }
+  }
+
+  // Only structure may stand in for a missing declaration, and only when the
+  // control set is unambiguous. Mixed or undersized sets stay unread.
+  function inferQuestionType(declared, radios, checkboxes) {
+    if (declared) return declared;
+    if (radios && checkboxes) return null;
+    if (checkboxes >= 2) return "multiple";
+    if (radios > 2) return "single";
+    if (radios === 2) return "true_false";
+    return null;
+  }
+
   function inputIdentity(input) {
     return { id: input.id, name: input.name, value: input.value,
       valueAttribute: input.getAttribute("value"), type: input.type, form: input.getAttribute("form") };
@@ -149,6 +176,7 @@
         truncated(labels[0])) return null;
     const optionText = text(labels[0]);
     if (!optionText || /^[A-Z][.、:：)）]?$/.test(optionText)) return null;
+    if (obfuscatedText(optionText) || obfuscatedFont(labels[0])) return null;
     return { id, text: optionText, input, identity: inputIdentity(input) };
   }
 
@@ -162,14 +190,19 @@
     const labels = [titleType?.[1] || titleType?.[2],
       ...typeNodes.map(node => text(node).match(EXACT_TYPE)?.[1])].filter(Boolean);
     const types = new Set(labels.map(label => TYPE_NAMES[label]));
-    if (types.size !== 1) return null;
-    const type = [...types][0];
+    if (types.size > 1) return null;
+    const declared = [...types][0];
     const stem = (titleType ? heading.slice(titleType[0].length) : heading)
       .replace(/^\s*\d+\s*[.、]\s*/, "").trim();
-    if (stem.length < 2 || !/[\p{L}\p{N}]/u.test(stem)) return null;
+    if (stem.length < 2 || !/[\p{L}\p{N}]/u.test(stem) ||
+        obfuscatedText(stem) || obfuscatedFont(titles[0])) return null;
     const inputs = [...container.querySelectorAll('input[type="radio"],input[type="checkbox"]')];
-    if (inputs.length < 2 || inputs.length > 20 ||
-        inputs.some(input => input.type !== (type === "multiple" ? "checkbox" : "radio") ||
+    if (inputs.length < 2 || inputs.length > 20) return null;
+    const radios = inputs.filter(input => input.type === "radio").length;
+    let type = inferQuestionType(declared, radios, inputs.length - radios);
+    if (!type) return null;
+    const guessed = !declared;
+    if (inputs.some(input => input.type !== (type === "multiple" ? "checkbox" : "radio") ||
           input.form !== container.closest("form"))) return null;
     const names = new Set(inputs.map(input => input.name));
     if (names.size !== 1 || !inputs[0].name) return null;
@@ -182,7 +215,12 @@
     if (type === "true_false") {
       const choices = mappings.map(mapping => mapping.text.replace(/^[A-Z][.、:：)）]?\s*/, "").trim());
       if (choices.length !== 2 || choices.filter(choice => /^(?:正确|对|是|√)$/.test(choice)).length !== 1 ||
-          choices.filter(choice => /^(?:错误|错|否|×)$/.test(choice)).length !== 1) return null;
+          choices.filter(choice => /^(?:错误|错|否|×)$/.test(choice)).length !== 1) {
+        // A declaration is authoritative; an inference may still be a plain
+        // two-option single-choice question, which is just as safe to answer.
+        if (!guessed) return null;
+        type = "single";
+      }
     }
     const id = container.getAttribute("data-questionid") || container.getAttribute("data-question-id") ||
       container.id || inputs[0].name;
@@ -191,7 +229,10 @@
     if (root.previousElementSibling?.matches("[data-lecture-context],.lecture-context,.chapter-context")) {
       contextNodes.push(root.previousElementSibling);
     }
-    const context = contextNodes.filter(node => !node.closest(QUESTION)).map(text).filter(Boolean).join("\n");
+    let context = contextNodes.filter(node => !node.closest(QUESTION)).map(text).filter(Boolean).join("\n");
+    // Garbled lecture text is noise for a text model; the question itself
+    // stays answerable, so drop the evidence instead of failing the question.
+    if (obfuscatedText(context) || contextNodes.some(obfuscatedFont)) context = "";
     if (stem.length > 20000 || context.length > 50000) return null;
     const question = {
       id, type, stem, options: mappings.map(({ id: optionId, text: optionText }) =>
