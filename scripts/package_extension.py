@@ -30,7 +30,13 @@ CORE_CONSTANT = re.compile(r"^\s*const SCRIPT_VERSION = '([^']+)'", re.MULTILINE
 
 def verify_core_versions(extension):
     """The UserScript banner and the in-page constant are synced by hand."""
-    text = (Path(extension) / "playback.js").read_text(encoding="utf-8")
+    playback = Path(extension) / "playback.js"
+    if not playback.exists():
+        raise FileNotFoundError(
+            f"playback.js not found at {playback}. Ensure all extension files "
+            f"are present before packaging."
+        )
+    text = playback.read_text(encoding="utf-8")
     metadata = CORE_VERSION.search(text)
     constant = CORE_CONSTANT.search(text)
     if metadata is None or constant is None:

@@ -202,6 +202,8 @@
     let type = inferQuestionType(declared, radios, inputs.length - radios);
     if (!type) return null;
     const guessed = !declared;
+    // Validate inputs against inferred type before proceeding. This check must
+    // happen after type inference succeeds to ensure type is not null.
     if (inputs.some(input => input.type !== (type === "multiple" ? "checkbox" : "radio") ||
           input.form !== container.closest("form"))) return null;
     const names = new Set(inputs.map(input => input.name));
@@ -220,6 +222,9 @@
         // two-option single-choice question, which is just as safe to answer.
         if (!guessed) return null;
         type = "single";
+        // Re-validate inputs after type change. single/multiple both use radios,
+        // so this check is redundant here but documents the invariant.
+        if (inputs.some(input => input.type !== "radio")) return null;
       }
     }
     const id = container.getAttribute("data-questionid") || container.getAttribute("data-question-id") ||
@@ -231,8 +236,10 @@
     }
     let context = contextNodes.filter(node => !node.closest(QUESTION)).map(text).filter(Boolean).join("\n");
     // Garbled lecture text is noise for a text model; the question itself
-    // stays answerable, so drop the evidence instead of failing the question.
-    if (obfuscatedText(context) || contextNodes.some(obfuscatedFont)) context = "";
+    // stays answerable. Mark obfuscation rather than dropping evidence entirely
+    // so that questions with different lectures don't collide in the cache.
+    const contextObfuscated = obfuscatedText(context) || contextNodes.some(obfuscatedFont);
+    if (contextObfuscated) context = "[obfuscated]";
     if (stem.length > 20000 || context.length > 50000) return null;
     const question = {
       id, type, stem, options: mappings.map(({ id: optionId, text: optionText }) =>

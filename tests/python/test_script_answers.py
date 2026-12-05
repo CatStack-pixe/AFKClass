@@ -285,6 +285,14 @@ class CanonicalQuestionKeyTests(unittest.TestCase):
         variant["stem"] = "本章的 tcp 定义"
         self.assertNotEqual(question_key(base), question_key(variant))
 
+    def test_option_order_affects_key(self):
+        """Option order is part of the question identity. Reordering options
+        creates a different question that will not match cached answers."""
+        base = question()
+        variant = copy.deepcopy(base)
+        variant["options"].reverse()
+        self.assertNotEqual(question_key(base), question_key(variant))
+
 
 if __name__ == "__main__":
     unittest.main()
