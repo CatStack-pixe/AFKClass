@@ -23,6 +23,7 @@
   };
   const LEADING_TYPE = /^(?:\d+\s*[.、]\s*)?(?:[（(【\[]\s*(单项选择题|多项选择题|单选题|多选题|判断题)\s*(?:[，,:：]\s*\d+(?:\.\d+)?\s*分)?\s*[）)】\]]|(单项选择题|多项选择题|单选题|多选题|判断题)\s*[:：])/;
   const EXACT_TYPE = /^[（(【\[]?\s*(单项选择题|多项选择题|单选题|多选题|判断题)\s*(?:[，,:：]\s*\d+(?:\.\d+)?\s*分)?\s*[）)】\]]?\s*$/;
+  const LEADING_DECLARATION = /^(?:\d+\s*[.、]\s*)?(?:[（(【\[]\s*[^\s（）()【】\[\]，,:：]+题(?:型)?\s*(?:[，,:：][^）)】\]]*)?[）)】\]]|[^\s（）()【】\[\]，,:：]+题(?:型)?\s*[:：])/;
   const IMAGE = "img,picture,svg,canvas,video,object,embed,iframe";
   const HIDDEN_METADATA = new Set([
     "courseid", "classid", "knowledgeid", "chapterid", "workid", "workanswerid",
@@ -115,26 +116,38 @@
         visible(node) && getComputedStyle(node).backgroundImage !== "none");
   }
 
-  // Cipher fonts (e.g. cxsecret) remap glyphs into a private-use block: the
-  // bytes look like text but carry no meaning to anything that reads the DOM.
+  // Cipher fonts can remap ordinary Unicode as well as private-use glyphs.
   const PRIVATE_USE = /[\u{E000}-\u{F8FF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
 
   function obfuscatedText(value) {
     return typeof value === "string" && PRIVATE_USE.test(value);
   }
 
+  function textEvidence(element) {
+    return [element, ...element.querySelectorAll("*")].flatMap(node => {
+      const value = [...node.childNodes].filter(child => child.nodeType === 3)
+        .map(child => child.nodeValue || "").join("").replace(/\s+/g, " ").trim();
+      if (!value || !visible(node) || !text(node)) return [];
+      return [{ text: value, font: getComputedStyle(node).fontFamily || "" }];
+    });
+  }
+
   function obfuscatedFont(element) {
-    try {
-      return getComputedStyle(element).fontFamily.toLowerCase().includes("cxsecret");
-    } catch {
-      return false;
+    return textEvidence(element).some(run => run.font.toLowerCase().includes("cxsecret"));
+  }
+
+  function lectureContext(root) {
+    const nodes = [...root.querySelectorAll("[data-lecture-context],.lecture-context,.chapter-context")];
+    if (root.previousElementSibling?.matches("[data-lecture-context],.lecture-context,.chapter-context")) {
+      nodes.push(root.previousElementSibling);
     }
+    return nodes.filter(node => !node.closest(QUESTION) && text(node));
   }
 
   // Only structure may stand in for a missing declaration, and only when the
   // control set is unambiguous. Mixed or undersized sets stay unread.
   function inferQuestionType(declared, radios, checkboxes) {
-    if (declared) return declared;
+    if (declared !== undefined) return Object.values(TYPE_NAMES).includes(declared) ? declared : null;
     if (radios && checkboxes) return null;
     if (checkboxes >= 2) return "multiple";
     if (radios > 2) return "single";
@@ -187,8 +200,10 @@
     const heading = text(titles[0]);
     const typeNodes = [...container.querySelectorAll(".questionType,.question-type,.type_tit,.mark_type")];
     const titleType = heading.match(LEADING_TYPE);
+    const declarations = typeNodes.map(text).filter(Boolean).map(value => value.match(EXACT_TYPE));
+    if (declarations.some(match => !match) || (!titleType && LEADING_DECLARATION.test(heading))) return null;
     const labels = [titleType?.[1] || titleType?.[2],
-      ...typeNodes.map(node => text(node).match(EXACT_TYPE)?.[1])].filter(Boolean);
+      ...declarations.map(match => match[1])].filter(Boolean);
     const types = new Set(labels.map(label => TYPE_NAMES[label]));
     if (types.size > 1) return null;
     const declared = [...types][0];
@@ -222,24 +237,16 @@
         // two-option single-choice question, which is just as safe to answer.
         if (!guessed) return null;
         type = "single";
-        // Re-validate inputs after type change. single/multiple both use radios,
-        // so this check is redundant here but documents the invariant.
+        // Both judgement and single choice use radios; preserve that invariant.
         if (inputs.some(input => input.type !== "radio")) return null;
       }
     }
     const id = container.getAttribute("data-questionid") || container.getAttribute("data-question-id") ||
       container.id || inputs[0].name;
     if (!id.trim()) return null;
-    const contextNodes = [...root.querySelectorAll("[data-lecture-context],.lecture-context,.chapter-context")];
-    if (root.previousElementSibling?.matches("[data-lecture-context],.lecture-context,.chapter-context")) {
-      contextNodes.push(root.previousElementSibling);
-    }
-    let context = contextNodes.filter(node => !node.closest(QUESTION)).map(text).filter(Boolean).join("\n");
-    // Garbled lecture text is noise for a text model; the question itself
-    // stays answerable. Mark obfuscation rather than dropping evidence entirely
-    // so that questions with different lectures don't collide in the cache.
-    const contextObfuscated = obfuscatedText(context) || contextNodes.some(obfuscatedFont);
-    if (contextObfuscated) context = "[obfuscated]";
+    const contextNodes = lectureContext(root);
+    const context = contextNodes.map(text).join("\n");
+    if (obfuscatedText(context) || contextNodes.some(obfuscatedFont)) return null;
     if (stem.length > 20000 || context.length > 50000) return null;
     const question = {
       id, type, stem, options: mappings.map(({ id: optionId, text: optionText }) =>
@@ -281,8 +288,10 @@
       page: location.href,
       questions: questions.map((item, index) => item?.signature || JSON.stringify({
         id: containers[index].id, text: text(containers[index]),
+        evidence: textEvidence(containers[index]),
         inputs: [...containers[index].querySelectorAll("input")].map(inputIdentity)
       })),
+      context: lectureContext(root).map(node => ({ text: text(node), evidence: textEvidence(node) })),
       fields: [...root.querySelectorAll("input,textarea,select,[contenteditable='true']")]
         .map(node => node instanceof HTMLInputElement ? inputIdentity(node) :
           { tag: node.tagName, id: node.id, name: node.getAttribute("name") }),

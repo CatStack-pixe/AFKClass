@@ -1,6 +1,6 @@
 # AFKClass
 
-用于学习通课程页面的 Chrome / Edge 扩展，当前版本 **0.3.36**。
+用于学习通课程页面的 Chrome / Edge 扩展，当前版本 **0.3.37**。
 
 扩展负责视频与音频的播放接续、暂停恢复和章节导航。章节测验留给用户手动完成；可选的本地 Python 桥接服务提供视频文字提取及随堂题辅助。
 
@@ -23,15 +23,24 @@
 - 章节测验与章节作业保留手动处理，播放导航继续寻找后续视频。
 - 默认保留视频随堂题处理，关闭自动跨课程切换。具体开关见 [配置说明](docs/configuration.md)。
 
+## Windows 实例管理
+
+双击根目录的 `instances.bat` 打开交互菜单，可启动、停止或查看独立的 Edge 实例。选择操作后输入实例名称，例如 `a b c`；每次操作后返回菜单。退出菜单会保留已启动的浏览器。
+
+每个实例使用独立的浏览器配置与扩展副本，登录状态保存在被忽略的 `.instances/` 中。入口会查找 Python 3.12+；[实例管理说明](docs/instances.md) 包含命令行参数及环境配置。
+
 ## 目录结构
 
 ```text
 extension/                 浏览器直接加载的扩展源码
 bridge/                    可选本地服务、答案校验和视频文字提取
+instances.bat              Windows 实例管理交互入口
 tests/
   javascript/              扩展与导航回归测试
   python/                  桥接、证据存储与答案校验测试
 scripts/
+  instances.py             实例管理后端
+  windows/                 Windows 窗口管理
   test.py                  从仓库根目录运行测试
   package_extension.py     生成不含机器凭据的扩展压缩包
 docs/                      架构、配置、桥接与版本说明
@@ -40,7 +49,7 @@ requirements-ocr.txt        可选 OCR 依赖
 pyproject.toml             Python 测试配置
 ```
 
-`local/`、`HANDOFF.md`、桥接令牌与 `state/` 运行数据均被 Git 忽略。
+`local/`、`.instances/`、`HANDOFF.md`、桥接令牌与 `state/` 运行数据均被 Git 忽略。
 
 ## 测试与打包
 
@@ -58,12 +67,14 @@ python scripts/package_extension.py
 python scripts/test.py --javascript
 ```
 
-压缩包生成到 `dist/AFKClass-0.3.36.zip`，可直接解压后加载。打包器根据扩展文件清单收集 12 个公开文件，并验证清单与文件哈希；本机生成的 `bridge-config.json` 始终排除。
+压缩包生成到 `dist/AFKClass-0.3.37.zip`，可直接解压后加载。打包器根据扩展文件清单收集 12 个公开文件，并验证清单与文件哈希；本机生成的 `bridge-config.json` 始终排除。
 
 ## 文档与来源
 
 - [模块结构](docs/architecture.md)
 - [配置说明](docs/configuration.md)
 - [本地桥接服务](docs/bridge.md)
+- [实例管理](docs/instances.md)
+- [答案缓存兼容策略](docs/cache_migration.md)
 - [版本记录](docs/changelog.md)
 - [第三方来源说明](THIRD_PARTY_NOTICES.md)

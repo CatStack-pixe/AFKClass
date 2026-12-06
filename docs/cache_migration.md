@@ -1,138 +1,25 @@
-# Cache Migration: canonical_text Breaking Change
+# 答案缓存兼容策略
 
-## Summary
+缓存按课程范围、题型、原始题干、原始上下文、有序选项文字、完整性及证据身份匹配。同一已知范围内 DOM 题目 ID 或选项 ID 变化可以重绑；文本内容、代码缩进、字符串中的空格、字符宽度和选项顺序保持有意义。
 
-PR #1 introduces `canonical_text` normalization to `question_key()`, which changes how questions are hashed for cache lookup. This is a **breaking change** that invalidates all existing cached answers.
+## 当前记录与旧格式
 
-## Impact
+新记录使用独立的 `exact-<sha256>.json` 文件名和 `version: 2`。独立前缀避免新精确键覆盖同目录中曾经使用归一化键的版本 1 文件。
 
-### Before (main branch)
-```python
-def question_key(question):
-    data = {key: question[key] for key in ("type", "stem", "context", "complete", "images")}
-    data["options"] = [option["text"] for option in question["options"]]
-    # ... scope and lecture handling ...
-    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-```
+读取时同时核对新记录、初始版本的精确键记录，以及早期 PR 中的归一化键记录。旧归一化仅用于定位已有文件，不能证明题目等价；只有记录中保存的原始题目身份完全一致，并重新通过两份答案校验，才复用答案。
 
-### After (PR branch)
-```python
-def question_key(question):
-    data = {key: canonical_text(question[key]) for key in ("type", "stem", "context")}
-    data["complete"] = question["complete"]
-    data["images"] = question["images"]
-    data["options"] = [canonical_text(option["text"]) for option in question["options"]]
-    # ... scope and lecture handling ...
-    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-```
+格式变化后的题目若没有精确记录，会进入现有解题和复核流程，而不是按相似文字复用。已有记录不需要批量改名或删除。
 
-### Consequences
+## 冲突保持
 
-1. **Cache Miss**: All previously cached questions will generate different hashes
-2. **Lost Answers**: Existing AI-reviewed answers won't be reused
-3. **Increased Cost**: Questions must be re-submitted to AI for review
-4. **Slower Response**: Initial requests after upgrade will be slower
+兼容路径中的 `conflict: true` 会继续阻止批准；再次取得一致的模型答案也不会自动清除人工待查状态。旧归一化文件可能曾混合多个原始题目的答案，因此该旧文件有冲突时，对应的兼容键继续保留待处理。
 
-### Example
+同一题目各兼容记录的答案不一致时，同样保留待处理。缓存读取、冲突标记和新记录写入在进程内串行处理，防止工作线程把同时发现的冲突覆盖为批准。
 
-Question with text "答案 A" (space) vs "答案A" (no space):
-- **Before**: Two different hashes → two separate cache entries → two AI reviews
-- **After**: Same hash → one cache entry → one AI review
+缓存暂时读写失败时保持待处理。恢复访问后再次提交请求即可重试；若双审已完成，仅重试保存和冲突检查，避免重复调用模型。已有冲突标记仍会阻止批准。
 
-## Benefit
+缓存位于被 Git 忽略的 `bridge/state/reviewed_answers/`。不要通过清空旧记录来处理升级，也不要把该目录打包上传。
 
-Prevents duplicate AI reviews for typographic variants:
-- Full-width vs half-width characters (ＴＣＰ vs TCP)
-- CJK spacing variations (答案 A vs 答案A)
-- Different whitespace types (nbsp, regular space, zero-width)
+## 回归覆盖
 
-## Migration Options
-
-### Option A: Dual-Key Lookup (Complex, Zero Downtime)
-```python
-def lookup(directory, question):
-    new_key = question_key_v2(question)  # With canonical_text
-    path = Path(directory) / (new_key + ".json")
-    if path.exists():
-        return load_and_validate(path, question)
-    
-    # Fallback to legacy key
-    legacy_key = question_key_v1(question)  # Without canonical_text
-    legacy_path = Path(directory) / (legacy_key + ".json")
-    if legacy_path.exists():
-        result = load_and_validate(legacy_path, question)
-        if result["status"] == "approve":
-            # Migrate to new key
-            migrate_cache_entry(legacy_path, path)
-        return result
-    
-    return {"status": "uncertain", "reason": "script_no_reviewed_match"}
-```
-
-**Pros**: Preserves existing cache, gradual migration
-**Cons**: Code complexity, maintains legacy logic indefinitely
-
-### Option B: One-Time Migration Script (Medium Risk)
-```python
-# scripts/migrate_cache.py
-def migrate_cache(cache_dir):
-    for old_file in cache_dir.glob("*.json"):
-        record = json.loads(old_file.read_text())
-        question = record["question"]
-        new_key = question_key(question)  # Uses canonical_text
-        new_file = cache_dir / (new_key + ".json")
-        old_file.rename(new_file)
-```
-
-**Pros**: Clean, maintains cache data
-**Cons**: Risk of corruption if script fails mid-way, requires careful testing
-
-### Option C: Accept Cache Invalidation (Recommended)
-Document as breaking change in changelog:
-
-```markdown
-## Breaking Changes
-
-### Cache Invalidation - canonical_text normalization
-
-Question hashes now normalize typography (full-width, whitespace variants) to prevent 
-duplicate AI reviews. **Existing cache will not be reused after this upgrade.**
-
-This is acceptable because:
-1. Prevents wasted AI reviews on spacing/encoding variants
-2. Cache rebuilds naturally during normal use
-3. Tool is for personal/development use with manageable cache size
-4. Benefit (fewer duplicate reviews) outweighs cost (one-time rebuild)
-
-If you have a large cache you want to preserve, run `scripts/migrate_cache.py` before 
-upgrading (requires both branches checked out).
-```
-
-**Pros**: Simple, no technical debt, clear tradeoff
-**Cons**: One-time cache rebuild cost
-
-## Recommendation
-
-**Accept cache invalidation (Option C)** because:
-
-1. This appears to be a personal/development tool, not production infrastructure
-2. The benefit (eliminating duplicate reviews) is ongoing and significant
-3. The cost (one-time cache rebuild) is temporary and manageable
-4. Complexity of migration (Options A/B) outweighs benefit
-5. PR author likely intended this tradeoff when adding canonical_text
-
-## Alternative: Revert canonical_text
-
-If cache preservation is critical, remove canonical_text from question_key:
-
-```python
-def question_key(question):
-    # Keep original behavior - exact text matching
-    data = {key: question[key] for key in ("type", "stem", "context", "complete", "images")}
-    data["options"] = [option["text"] for option in question["options"]]
-    # ...
-```
-
-And apply canonical_text only for display/UI purposes, not cache keys.
-
-**This sacrifices the deduplication benefit to preserve cache compatibility.**
+测试覆盖全角选项交换、带中文的字符串空格、代码缩进、初始版本批准记录、两种旧格式冲突记录，以及新旧记录并存时的冲突继承。真实 `remember()`、`lookup()` 与服务任务路径都会参与验证。

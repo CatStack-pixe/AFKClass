@@ -51,6 +51,14 @@ test("mixed or insufficient controls are never guessed", () => {
   assert.equal(inferQuestionType(undefined, 0, 0), null);
 });
 
+test("an unsupported declaration is never treated as a missing one", () => {
+  const { inferQuestionType } = api();
+  for (const declared of ["matching", "填空题", "", null, false]) {
+    assert.equal(inferQuestionType(declared, 3, 0), null);
+    assert.equal(inferQuestionType(declared, 0, 3), null);
+  }
+});
+
 test("private-use glyph text is recognised as obfuscated", () => {
   const { obfuscatedText } = api();
   assert.equal(obfuscatedText(BMP_GLYPH), true);
