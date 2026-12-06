@@ -14,7 +14,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from script_answers import lookup, question_key, remember
-from test_script_answers import TEMP_ROOT, question, remapped_question, solution
+from test_script_answers import (
+    BASELINE_KEY, PR_COLLISION_KEYS, PR_NORMALIZED_KEY, TEMP_ROOT,
+    exact_record_path, question, remapped_question, semantic_collision_cases,
+    solution, write_v1_record,
+)
 
 
 # Execute the real server source with an isolated root so importing these tests
@@ -128,7 +132,7 @@ class BridgeIntegrationTests(unittest.TestCase):
 
     def invalidate_review(self, data, change):
         directory = self.state / "reviewed_answers"
-        record_path = directory / (question_key(data) + ".json")
+        record_path = exact_record_path(directory, data)
         if change == "conflict":
             other = solution(data, [data["options"][1]["id"]])
             self.assertFalse(remember(directory, data, other, other))
@@ -309,7 +313,7 @@ class BridgeIntegrationTests(unittest.TestCase):
                 directory = self.state / "reviewed_answers"
                 self.assertEqual(lookup(directory, data)["status"], "uncertain")
                 record = json.loads(
-                    (directory / (question_key(data) + ".json")).read_text(
+                    exact_record_path(directory, data).read_text(
                         encoding="utf-8"
                     )
                 )
@@ -502,6 +506,445 @@ class BridgeIntegrationTests(unittest.TestCase):
                 self.assertEqual(result["source"], "ai")
                 self.assert_independent_calls()
 
+    def test_semantic_collisions_require_new_worker_reviews_and_revalidate_jobs(self):
+        directory = self.state / "reviewed_answers"
+        for source in ("current", "pr"):
+            for name, original, current in semantic_collision_cases():
+                with self.subTest(source=source, case=name):
+                    # Separate fixture scopes keep the current and PR runs independent.
+                    original["scope"] += "/" + source
+                    current["scope"] = original["scope"]
+                    if source == "pr":
+                        # The frozen PR hash includes the original scope.
+                        original["scope"] = question()["scope"]
+                        current["scope"] = original["scope"]
+                        write_v1_record(
+                            directory, original, PR_COLLISION_KEYS[name]
+                        )
+                    else:
+                        self.assertTrue(remember(
+                            directory, original, solution(original), solution(original)
+                        ))
+                    self.ready = False
+                    self.solve.reset_mock()
+                    self.assertEqual(lookup(directory, current)["status"], "uncertain")
+                    job_id = self.submit(current)["job_id"]
+                    held = self.await_result(job_id)
+                    self.assertEqual(held["status"], "hold")
+                    self.assertEqual(held["reason"], "codex_login_required")
+                    self.solve.assert_not_called()
+                    # A stale PR job approval must also lose approval on refresh.
+                    stale = {
+                        "status": "approve", "answer": [current["options"][0]["id"]],
+                        "source": "script", "reason": "script_reviewed_match",
+                    }
+                    refreshed = server.refresh_cached_result(
+                        current, stale, script_first=True
+                    )
+                    self.assertEqual(refreshed["status"], "hold")
+                    self.assertEqual(refreshed["answer"], [])
+                    self.ready = True
+                    self.solve.side_effect = lambda data, directory, role: solution(
+                        data, [data["options"][1]["id"]]
+                    )
+                    self.assertEqual(self.submit(current)["job_id"], job_id)
+                    approved = self.await_result(job_id)
+                    self.assertEqual(approved["status"], "approve")
+                    self.assertEqual(approved["source"], "ai")
+                    self.assertEqual(
+                        approved["answer"], [current["options"][1]["id"]]
+                    )
+                    self.assert_independent_calls()
+                    self.assertEqual(
+                        lookup(directory, original)["answer"],
+                        [original["options"][0]["id"]],
+                    )
+
+    def test_v1_approval_serves_new_dom_worker_offline_and_survives_refresh(self):
+        for key, formatted in (
+            (BASELINE_KEY, False),
+            (PR_NORMALIZED_KEY, False),
+            (PR_NORMALIZED_KEY, True),
+        ):
+            with self.subTest(key=key, formatted=formatted):
+                directory = self.state / "reviewed_answers"
+                for existing in directory.glob("*.json"):
+                    existing.unlink()
+                original = question()
+                if formatted:
+                    original["stem"] = "哪项描述符合本章的ＴＣＰ定义？"
+                    original["options"][0]["text"] += "\u00a0"
+                write_v1_record(directory, original, key)
+                current = remapped_question(original, f"offline-{key}-{formatted}")
+                self.ready = False
+                self.solve.reset_mock()
+                job_id = self.submit(current)["job_id"]
+                approved = self.await_result(job_id)
+                self.assertEqual(approved["status"], "approve")
+                self.assertEqual(approved["source"], "script")
+                self.assertEqual(approved["answer"], ["new-dom-option-0"])
+                server.WORKERS.submit(lambda: None).result(timeout=3)
+                for cache in ("memory", "disk"):
+                    if cache == "disk":
+                        self.use_disk_cache(job_id)
+                    refreshed = self.request("/jobs/" + job_id)
+                    self.assertEqual(refreshed["status"], "approve")
+                    self.assertEqual(refreshed["answer"], ["new-dom-option-0"])
+                self.solve.assert_not_called()
+
+    def test_v1_conflict_holds_new_dom_worker_even_after_agreeing_ai_reviews(self):
+        for key, exact_approval in product(
+            (BASELINE_KEY, PR_NORMALIZED_KEY), (False, True)
+        ):
+            with self.subTest(key=key, exact_approval=exact_approval):
+                directory = self.state / "reviewed_answers"
+                for existing in directory.glob("*.json"):
+                    existing.unlink()
+                current = remapped_question(question(), f"conflict-{key}-{exact_approval}")
+                if exact_approval:
+                    self.assertTrue(remember(
+                        directory, current, solution(current), solution(current)
+                    ))
+                legacy = write_v1_record(directory, question(), key, conflict=True)
+                before = legacy.read_bytes()
+                self.ready = True
+                self.solve.reset_mock()
+                job_id = self.submit(current)["job_id"]
+                held = self.await_result(job_id)
+                self.assertEqual(held["status"], "hold")
+                self.assertEqual(held["reason"], "script_record_conflict")
+                self.assertEqual(held["answer"], [])
+                self.assert_independent_calls()
+                server.WORKERS.submit(lambda: None).result(timeout=3)
+                self.ready = False
+                self.solve.reset_mock()
+                for cache in ("memory", "disk"):
+                    if cache == "disk":
+                        self.use_disk_cache(job_id)
+                    refreshed = self.request("/jobs/" + job_id)
+                    self.assertEqual(refreshed["status"], "hold")
+                    self.assertEqual(refreshed["reason"], "script_record_conflict")
+                    self.assertEqual(refreshed["answer"], [])
+                self.solve.assert_not_called()
+                self.assertEqual(lookup(directory, current)["status"], "uncertain")
+                self.assertIs(json.loads(
+                    exact_record_path(directory, current).read_text(encoding="utf-8")
+                )["conflict"], True)
+                self.assertEqual(legacy.read_bytes(), before)
+
+    def test_unreadable_legacy_conflict_holds_worker_without_overwriting_history(self):
+        directory = self.state / "reviewed_answers"
+        legacy = write_v1_record(
+            directory, question(), PR_NORMALIZED_KEY, conflict=True
+        )
+        before = legacy.read_bytes()
+        current = remapped_question(question())
+        read_text = Path.read_text
+
+        def inaccessible(path, *args, **kwargs):
+            if path == legacy:
+                raise PermissionError("synthetic record read failure")
+            return read_text(path, *args, **kwargs)
+
+        self.ready = True
+        with patch.object(Path, "read_text", new=inaccessible):
+            job_id = self.submit(current)["job_id"]
+            held = self.await_result(job_id)
+            self.assertEqual(held["status"], "hold")
+            self.assertEqual(held["reason"], "script_cache_unavailable")
+            self.assertEqual(held["answer"], [])
+            self.solve.assert_not_called()
+            server.WORKERS.submit(lambda: None).result(timeout=3)
+        self.assertEqual(legacy.read_bytes(), before)
+        self.assertFalse(exact_record_path(directory, current).exists())
+        self.assertEqual(lookup(directory, current)["status"], "uncertain")
+
+    def test_cache_read_outage_recovers_on_post_without_retrying_ai_during_outage(self):
+        for cache, key, failure, conflicted in product(
+            ("memory", "disk"),
+            (BASELINE_KEY, PR_NORMALIZED_KEY, "v2"),
+            ("read_text", "stat"),
+            (False, True),
+        ):
+            with self.subTest(cache=cache, key=key, failure=failure, conflicted=conflicted):
+                directory = self.state / f"read-{cache}-{key}-{failure}-{conflicted}"
+                with patch.object(server, "STATE", directory), patch.object(self, "state", directory):
+                    reviews = directory / "reviewed_answers"
+                    data = question(f"read-{cache}-{key}-{failure}-{conflicted}")
+                    if key == "v2":
+                        self.assertTrue(remember(reviews, data, solution(data), solution(data)))
+                        blocked = exact_record_path(reviews, data)
+                    else:
+                        blocked = write_v1_record(reviews, data, key)
+                    if conflicted:
+                        record = json.loads(blocked.read_text(encoding="utf-8"))
+                        record["conflict"] = True
+                        blocked.write_text(json.dumps(record), encoding="utf-8")
+                    else:
+                        blocked.write_text("{", encoding="utf-8")
+                    before = blocked.read_bytes()
+                    original = getattr(Path, failure)
+
+                    def inaccessible(path, *args, **kwargs):
+                        if path == blocked:
+                            raise PermissionError("synthetic cache read failure")
+                        return original(path, *args, **kwargs)
+
+                    self.ready = True
+                    self.solve.reset_mock()
+                    with patch.object(Path, failure, new=inaccessible):
+                        job_id = self.submit(data)["job_id"]
+                        held = self.await_result(job_id)
+                        self.assertEqual(held["reason"], "script_cache_unavailable")
+                        self.assertEqual(held["status"], "hold")
+                        self.assertEqual(held["answer"], [])
+                        server.WORKERS.submit(lambda: None).result(timeout=3)
+                        if cache == "disk":
+                            self.use_disk_cache(job_id)
+                        for _ in range(2):
+                            with patch.object(
+                                server.WORKERS, "submit", wraps=server.WORKERS.submit
+                            ) as queued:
+                                self.assertEqual(self.submit(data)["status"], "hold")
+                                self.assertEqual(
+                                    self.request("/jobs/" + job_id)["reason"],
+                                    "script_cache_unavailable",
+                                )
+                                queued.assert_not_called()
+                        self.solve.assert_not_called()
+                        self.assertEqual(blocked.read_bytes(), before)
+                    retry = self.submit(data)
+                    self.assertEqual(retry["job_id"], job_id)
+                    self.assertEqual(retry["status"], "pending")
+                    result = self.await_result(job_id)
+                    server.WORKERS.submit(lambda: None).result(timeout=3)
+                    self.assert_independent_calls()
+                    if conflicted:
+                        self.assertEqual(result["status"], "hold")
+                        self.assertEqual(result["reason"], "script_record_conflict")
+                        self.assertEqual(self.submit(data)["status"], "hold")
+                        self.assertEqual(self.solve.call_count, 2)
+                        self.assertEqual(lookup(reviews, data)["status"], "uncertain")
+                    else:
+                        self.assertEqual(result["status"], "approve")
+                        self.assertEqual(result["answer"], ["original-A"])
+                        self.assertEqual(lookup(reviews, data)["status"], "approve")
+                    if key != "v2":
+                        self.assertEqual(blocked.read_bytes(), before)
+
+    def test_cache_write_outage_retries_only_persistence_and_preserves_conflicts(self):
+        for cache, failure, conflicted in product(
+            ("memory", "disk"), ("mkdir", "write_text", "replace"), (False, True)
+        ):
+            with self.subTest(cache=cache, failure=failure, conflicted=conflicted):
+                directory = self.state / f"write-{cache}-{failure}-{conflicted}"
+                with patch.object(server, "STATE", directory), patch.object(self, "state", directory):
+                    reviews = directory / "reviewed_answers"
+                    data = question(f"write-{cache}-{failure}-{conflicted}")
+                    legacy = None
+                    if conflicted:
+                        legacy = write_v1_record(
+                            reviews, data, PR_NORMALIZED_KEY, conflict=True
+                        )
+                        before = legacy.read_bytes()
+                    original = server.os.replace if failure == "replace" else getattr(Path, failure)
+
+                    def inaccessible(path, *args, **kwargs):
+                        target = Path(args[0]) if failure == "replace" else path
+                        if target == reviews or target.parent == reviews:
+                            raise PermissionError("synthetic cache write failure")
+                        return original(path, *args, **kwargs)
+
+                    self.ready = True
+                    self.solve.reset_mock()
+                    target = server.os if failure == "replace" else Path
+                    with patch.object(target, failure, new=inaccessible):
+                        job_id = self.submit(data)["job_id"]
+                        held = self.await_result(job_id)
+                        self.assertEqual(held["status"], "hold")
+                        self.assertEqual(held["reason"], "script_cache_unavailable")
+                        self.assertEqual(held["answer"], [])
+                        self.assert_independent_calls()
+                        server.WORKERS.submit(lambda: None).result(timeout=3)
+                        if cache == "disk":
+                            self.use_disk_cache(job_id)
+                        for _ in range(2):
+                            self.submit(data)
+                            self.assertEqual(
+                                self.await_result(job_id)["reason"], "script_cache_unavailable"
+                            )
+                            server.WORKERS.submit(lambda: None).result(timeout=3)
+                            self.assertEqual(self.solve.call_count, 2)
+                    self.assertEqual(self.submit(data)["job_id"], job_id)
+                    result = self.await_result(job_id)
+                    server.WORKERS.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(self.solve.call_count, 2)
+                    if conflicted:
+                        self.assertEqual(result["status"], "hold")
+                        self.assertEqual(result["reason"], "script_record_conflict")
+                        self.assertEqual(self.submit(data)["status"], "hold")
+                        self.assertEqual(legacy.read_bytes(), before)
+                        self.assertEqual(lookup(reviews, data)["status"], "uncertain")
+                    else:
+                        self.assertEqual(result["status"], "approve")
+                        self.assertEqual(result["answer"], ["original-A"])
+                        self.assertEqual(lookup(reviews, data)["status"], "approve")
+
+    def test_model_permission_error_does_not_enter_cache_recovery(self):
+        self.ready = True
+        self.solve.side_effect = PermissionError("synthetic model failure")
+        data = question()
+        job_id = self.submit(data)["job_id"]
+        result = self.await_result(job_id)
+        server.WORKERS.submit(lambda: None).result(timeout=3)
+        self.assertEqual(result["status"], "hold")
+        self.assertEqual(result["reason"], "PermissionError")
+        for _ in range(2):
+            self.assertEqual(self.submit(data)["status"], "hold")
+        self.assertEqual(self.solve.call_count, 1)
+
+    def test_io_hold_retains_approval_evidence_and_detects_recovery_conflicts(self):
+        for cache, same_job, answer_index in product(
+            ("memory", "disk"), (False, True), (0, 1)
+        ):
+            with self.subTest(cache=cache, same_job=same_job, answer_index=answer_index):
+                data = question(f"approval-io-{cache}-{same_job}-{answer_index}")
+                data["context"] += data["id"]
+                job_id = self.cached_approval(data, "script")
+                reviews = self.state / "reviewed_answers"
+                record = exact_record_path(reviews, data)
+                read_text = Path.read_text
+
+                def inaccessible(path, *args, **kwargs):
+                    if path == record:
+                        raise PermissionError("synthetic reviewed answer outage")
+                    return read_text(path, *args, **kwargs)
+
+                self.ready = True
+                if cache == "disk":
+                    self.use_disk_cache(job_id)
+                with patch.object(Path, "read_text", new=inaccessible):
+                    for _ in range(2):
+                        for result in (self.request("/jobs/" + job_id), self.submit(data)):
+                            self.assertEqual(result["status"], "hold")
+                            self.assertEqual(result["reason"], "script_cache_unavailable")
+                            self.assertEqual(result["answer"], [])
+                            self.assertFalse(any(key.startswith("_") for key in result))
+                    self.solve.assert_not_called()
+                record.write_text("{", encoding="utf-8")
+                self.solve.side_effect = lambda current, directory, role: solution(
+                    current, [current["options"][answer_index]["id"]]
+                )
+                if not same_job:
+                    learned = remapped_question(data, "recovered-" + data["id"])
+                    repaired_id = self.submit(learned)["job_id"]
+                    self.assertEqual(self.await_result(repaired_id)["status"], "approve")
+                    server.WORKERS.submit(lambda: None).result(timeout=3)
+                self.submit(data)
+                result = self.await_result(job_id)
+                server.WORKERS.submit(lambda: None).result(timeout=3)
+                self.assert_independent_calls()
+                self.assertEqual(result["status"], "hold" if answer_index else "approve")
+                if answer_index:
+                    self.assertEqual(result["reason"], "cached_answer_conflict")
+                    self.assertEqual(result["answer"], [])
+                    self.assertIs(json.loads(record.read_text(encoding="utf-8"))["conflict"], True)
+                    pair = solution(data, [data["options"][1]["id"]])
+                    self.assertFalse(remember(reviews, data, pair, pair))
+                self.solve.reset_mock()
+                for _ in range(2):
+                    for repeated in (self.submit(data), self.request("/jobs/" + job_id)):
+                        self.assertEqual(repeated["status"], result["status"])
+                        self.assertFalse(any(key.startswith("_") for key in repeated))
+                self.solve.assert_not_called()
+
+    def test_pending_pair_read_outage_recovers_without_new_model_calls(self):
+        for cache, failure, conflicted in product(
+            ("memory", "disk"), ("read_text", "stat"), (False, True)
+        ):
+            with self.subTest(cache=cache, failure=failure, conflicted=conflicted):
+                data = question(f"pending-io-{cache}-{failure}-{conflicted}")
+                data["context"] += data["id"]
+                reviews = self.state / "reviewed_answers"
+                write_text = Path.write_text
+
+                def unwritable(path, *args, **kwargs):
+                    if path.parent == reviews:
+                        raise PermissionError("synthetic answer cache write failure")
+                    return write_text(path, *args, **kwargs)
+
+                self.ready = True
+                self.solve.reset_mock()
+                with patch.object(Path, "write_text", new=unwritable):
+                    job_id = self.submit(data)["job_id"]
+                    self.assertEqual(self.await_result(job_id)["reason"], "script_cache_unavailable")
+                    server.WORKERS.submit(lambda: None).result(timeout=3)
+                self.assert_independent_calls()
+                pending = self.state / "jobs" / job_id / "cache-review.json"
+                original = getattr(Path, failure)
+                race = cache == "memory" and failure == "read_text" and not conflicted
+                reads = 0
+
+                def unreadable(path, *args, **kwargs):
+                    nonlocal reads
+                    if path == pending:
+                        reads += 1
+                        if race and reads == 1:
+                            return original(path, *args, **kwargs)
+                        raise PermissionError("synthetic pending pair read failure")
+                    return original(path, *args, **kwargs)
+
+                if conflicted:
+                    write_v1_record(reviews, data, question_key(data), conflict=True)
+                if cache == "disk":
+                    self.use_disk_cache(job_id)
+                with patch.object(Path, failure, new=unreadable):
+                    if race:
+                        self.assertEqual(self.submit(data)["status"], "pending")
+                        self.assertEqual(
+                            self.await_result(job_id)["reason"], "script_cache_unavailable"
+                        )
+                        server.WORKERS.submit(lambda: None).result(timeout=3)
+                    for _ in range(2):
+                        with patch.object(
+                            server.WORKERS, "submit", wraps=server.WORKERS.submit
+                        ) as queued:
+                            held = self.submit(data)
+                            self.assertEqual(held["status"], "hold")
+                            self.assertEqual(held["reason"], "script_cache_unavailable")
+                            self.assertEqual(held["answer"], [])
+                            self.assertFalse(any(key.startswith("_") for key in held))
+                            queued.assert_not_called()
+                        self.assertEqual(self.solve.call_count, 2)
+                self.assertEqual(self.submit(data)["status"], "pending")
+                result = self.await_result(job_id)
+                server.WORKERS.submit(lambda: None).result(timeout=3)
+                self.assertEqual(result["status"], "hold" if conflicted else "approve")
+                if conflicted:
+                    self.assertEqual(result["reason"], "script_record_conflict")
+                for _ in range(2):
+                    self.assertEqual(self.submit(data)["status"], result["status"])
+                self.assertEqual(self.solve.call_count, 2)
+
+    def test_invalidated_v2_jobs_cannot_reuse_v1_approval_before_fresh_review(self):
+        for key in (BASELINE_KEY, PR_NORMALIZED_KEY):
+            with self.subTest(key=key):
+                data = question("invalidated-with-" + key)
+                job_id = self.cached_approval(data, "script")
+                directory = self.state / "reviewed_answers"
+                write_v1_record(directory, data, key)
+                self.invalidate_review(data, "malformed")
+                held = self.request("/jobs/" + job_id)
+                self.assertEqual(held["status"], "hold")
+                self.assertEqual(held["reason"], "script_record_invalidated")
+                self.solve.assert_not_called()
+                self.ready = True
+                self.submit(data)
+                approved = self.await_result(job_id)
+                self.assertEqual(approved["status"], "approve")
+                self.assertEqual(approved["source"], "ai")
+                self.assert_independent_calls()
+
     def test_conflict_falls_back_and_disagreeing_ai_holds(self):
         data = question()
         directory = self.state / "reviewed_answers"
@@ -532,7 +975,7 @@ class BridgeIntegrationTests(unittest.TestCase):
         self.assert_independent_calls()
         self.assertEqual(lookup(directory, data)["status"], "uncertain")
         record = json.loads(
-            (directory / (question_key(data) + ".json")).read_text(encoding="utf-8")
+            exact_record_path(directory, data).read_text(encoding="utf-8")
         )
         self.assertIs(record["conflict"], True)
 
@@ -543,7 +986,7 @@ class BridgeIntegrationTests(unittest.TestCase):
         for index, payload in enumerate(("{", "[]")):
             with self.subTest(payload=payload):
                 data = question(f"malformed-record-{index}")
-                (directory / (question_key(data) + ".json")).write_text(
+                exact_record_path(directory, data).write_text(
                     payload, encoding="utf-8"
                 )
                 self.solve.reset_mock()

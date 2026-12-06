@@ -23,6 +23,7 @@ state/
 # Build output, temporary test files and language/editor caches.
 /dist/
 /.tmp/
+/.instances/
 __pycache__/
 *.py[cod]
 .pytest_cache/

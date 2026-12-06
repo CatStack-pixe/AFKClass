@@ -169,7 +169,28 @@ def run_solution(question, directory, role):
     return json.loads(output_path.read_text(encoding="utf-8"))
 
 
-def process_job(job_id, question):
+class PendingCacheUnavailable(OSError):
+    """Only I/O on the saved independent review is eligible for cache retry."""
+
+
+def pending_cache_review(directory, question):
+    """Reuse a completed independent pair only after its cache write failed."""
+    try:
+        path = directory / "cache-review.json"
+        if path.stat().st_size > 1_000_000:
+            return None
+        review = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(review, dict) or review.get("question") != question or
+                validate_pair(question, review["solver"], review["reviewer"])["status"] != "approve"):
+            return None
+        return review["solver"], review["reviewer"]
+    except (FileNotFoundError, ValueError, TypeError, KeyError):
+        return None
+    except OSError as exc:
+        raise PendingCacheUnavailable from exc
+
+
+def process_job(job_id, question, *, retry_cache=False, approved_answer=None):
     directory = STATE / "jobs" / job_id
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "question.json").write_text(json.dumps(question, ensure_ascii=False), encoding="utf-8")
@@ -183,20 +204,44 @@ def process_job(job_id, question):
             (directory / "script.json").write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
             if script["status"] == "approve":
                 result = script
+            elif script.get("reason") == "script_cache_unavailable":
+                result = {**script, "status": "hold", "answer": [], "source": "script"}
             elif not codex_ready():
                 result = {"status": "hold", "reason": "codex_login_required", "answer": [], "source": "ai"}
             else:
-                first = run_solution(question, directory, "solver")
-                second = run_solution(question, directory, "independent_reviewer")
+                pair = pending_cache_review(directory, question) if retry_cache else None
+                if pair is None:
+                    first = run_solution(question, directory, "solver")
+                    second = run_solution(question, directory, "independent_reviewer")
+                else:
+                    first, second = pair
                 result = {**validate_pair(question, first, second), "source": "ai"}
                 if result["status"] == "approve":
-                    if not script_remember(STATE / "reviewed_answers", question, first, second):
-                        result = {"status": "hold", "reason": "script_record_conflict",
-                                  "answer": [], "source": "ai"}
+                    try:
+                        remembered = script_remember(STATE / "reviewed_answers", question, first, second)
+                    except OSError:
+                        # Keep this exact pair in the isolated job, not in the
+                        # unavailable answer cache. Retrying persistence must
+                        # still merge every old conflict under the cache lock.
+                        (directory / "cache-review.json").write_text(json.dumps({
+                            "question": question, "solver": first, "reviewer": second,
+                        }, ensure_ascii=False), encoding="utf-8")
+                        result = {"status": "hold", "reason": "script_cache_unavailable",
+                                  "answer": [], "source": "ai",
+                                  "_approved_answer": result["answer"]}
+                    else:
+                        if not remembered:
+                            result = {"status": "hold", "reason": "script_record_conflict",
+                                      "answer": [], "source": "ai"}
+    except PendingCacheUnavailable:
+        result = {"status": "hold", "reason": "script_cache_unavailable",
+                  "answer": [], "source": "ai"}
     except Exception as exc:
         # Never write CLI stderr: login and provider errors can contain credentials.
         result = {"status": "hold", "reason": type(exc).__name__, "answer": []}
         LOG.info("Job held due to %s", type(exc).__name__)
+    if approved_answer is not None:
+        result = refresh_cached_result(question, {**result, "_approved_answer": approved_answer})
     with LOCK:
         JOBS[job_id] = result
     (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
@@ -207,16 +252,26 @@ def refresh_cached_result(question, result, *, script_first=False):
     if result.get("reason") in {"cached_answer_conflict", "script_record_conflict"}:
         script_mark_conflict(STATE / "reviewed_answers", question)
         return result
+    approved_answer = result.get("_approved_answer")
+    if approved_answer is None and result.get("status") == "approve":
+        approved_answer = result.get("answer", [])
     script = script_lookup(STATE / "reviewed_answers", question)
+    if script.get("reason") == "script_cache_unavailable":
+        if result.get("reason") == "script_cache_unavailable":
+            return result
+        held = {**script, "status": "hold", "answer": [], "source": "script"}
+        if approved_answer is not None:
+            held["_approved_answer"] = approved_answer
+        return held
     if script["status"] == "approve":
-        if result.get("status") == "approve" and set(result.get("answer", [])) != set(script["answer"]):
+        if approved_answer is not None and set(approved_answer) != set(script["answer"]):
             script_mark_conflict(STATE / "reviewed_answers", question)
             return {"status": "hold", "reason": "cached_answer_conflict",
                     "answer": [], "source": "script"}
         return script if script_first or result.get("status") == "hold" else result
     if result.get("status") == "approve":
         return {"status": "hold", "reason": "script_record_invalidated",
-                "answer": [], "source": "script"}
+                "answer": [], "source": "script", "_approved_answer": approved_answer}
     return result
 
 
@@ -225,6 +280,7 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def reply(self, code, data):
+        data = {key: value for key, value in data.items() if not key.startswith("_")}
         encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -326,11 +382,26 @@ class Handler(BaseHTTPRequestHandler):
                     WORKERS.submit(process_job, job_id, question)
             result = refresh_cached_result(question, result, script_first=True)
             JOBS[job_id] = result
-            if result.get("reason") in {"codex_login_required", "script_record_invalidated",
-                                       "cached_answer_conflict"} and ready:
+            retry_cache = (
+                result.get("reason") == "script_cache_unavailable" and ready and
+                script_lookup(STATE / "reviewed_answers", question).get("reason") !=
+                "script_cache_unavailable"
+            )
+            if retry_cache and result.get("source") == "ai":
+                try:
+                    pending_cache_review(STATE / "jobs" / job_id, question)
+                except PendingCacheUnavailable:
+                    retry_cache = False
+            if ready and (retry_cache or result.get("reason") in {
+                    "codex_login_required", "script_record_invalidated"}):
+                retry_review = retry_cache and result.get("source") == "ai"
+                approved_answer = result.get("_approved_answer")
                 result = {"status": "pending", "answer": []}
+                if approved_answer is not None:
+                    result["_approved_answer"] = approved_answer
                 JOBS[job_id] = result
-                WORKERS.submit(process_job, job_id, question)
+                WORKERS.submit(process_job, job_id, question, retry_cache=retry_review,
+                               approved_answer=approved_answer)
         self.reply(202 if result["status"] == "pending" else 200, {"job_id": job_id, **result})
 
 
