@@ -19,6 +19,8 @@
   ]);
   let busy = false;
   let stopped = false;
+  let suspended = false;
+  let lifecycle = 0;
   let timer = null;
   let retryAt = 0;
   let noCandidatesSince = null;
@@ -32,6 +34,7 @@
   let attemptedEntry = null;
   let terminalAdvance = null;
   let banner = null;
+  const inactive = () => stopped || suspended;
 
   function query(node, selector) {
     try { return Array.from(node.querySelectorAll(selector)); } catch { return []; }
@@ -144,13 +147,14 @@
     } catch {}
   }
   function message(action, fields = {}) {
+    const generation = lifecycle;
     return new Promise(resolve => {
       let done = false;
       const finish = value => {
         if (done) return;
         done = true;
         root.clearTimeout(timeout);
-        resolve(value && typeof value === "object" ? value : { status: "unavailable" });
+        resolve(generation === lifecycle && value && typeof value === "object" ? value : { status: "unavailable" });
       };
       const timeout = root.setTimeout(() => finish(null), 5000);
       try {
@@ -171,7 +175,7 @@
         playback.playbackStopReason !== reason ||
         root.window !== root.window.top ||
         !actualStudyPage(root.location.href) ||
-        stopped || userStopped() ||
+        inactive() || userStopped() ||
         documents().some(node => riskRequired(node) || faceRequired(node))) {
       return Promise.resolve({ status: "hold", reason: "advance" });
     }
@@ -207,7 +211,7 @@
     if (!attempt || (!attempt.retryable && !attempt.inFlight)) return null;
     let playback = null;
     try { playback = root.__afkPlaybackRuntime?.status?.(); } catch {}
-    if (stopped || userStopped() || root.document !== attempt.document ||
+    if (inactive() || userStopped() || root.document !== attempt.document ||
         root.location.href !== attempt.href || root.window !== root.window.top ||
         !actualStudyPage(root.location.href) ||
         playback?.courseId !== courseId(root.location.href) ||
@@ -308,13 +312,13 @@
     const doc = root.document;
     const id = courseId(url);
     if (!id || !actualStudyPage(url) || root.window !== root.window.top ||
-        stopped || userStopped() || root.__afkCoursePolicy?.isExcluded?.() === true ||
+        inactive() || userStopped() || root.__afkCoursePolicy?.isExcluded?.() === true ||
         documents().some(node => riskRequired(node) || faceRequired(node))) return false;
     const state = await message("status");
     return state.status === "ok" && state.selectionOwned === true &&
       state.pending?.phase === "opening" && state.pending.selectedCourseId === id &&
       (state.faceRetryCourseIds || []).includes(id) && root.location.href === url &&
-      root.document === doc && !stopped && !userStopped() &&
+      root.document === doc && !inactive() && !userStopped() &&
       root.__afkCoursePolicy?.isExcluded?.() !== true &&
       !documents().some(node => riskRequired(node) || faceRequired(node));
   }
@@ -484,7 +488,9 @@
     // The playback driver stops ticking at a terminal state. This poll owns
     // retries, bound to the original document and the still-live stop reason.
     const retry = terminalRetry();
-    if (busy || stopped || Date.now() < retryAt) return;
+    if (busy || inactive() || Date.now() < retryAt) return;
+    const generation = lifecycle;
+    const interrupted = () => inactive() || generation !== lifecycle;
     busy = true;
     try {
       const url = pageUrl(root.location.href);
@@ -502,7 +508,7 @@
       if (cards.length) {
         const portalDocument = root.document;
         const state = await message("portal");
-        if (stopped || root.document !== portalDocument || root.location.href !== url.href ||
+        if (interrupted() || root.document !== portalDocument || root.location.href !== url.href ||
             userStopped() || documents().some(riskRequired)) return;
         if (state.status !== "ok") { retryAt = Date.now() + 10000; return; }
         if (state.selectionOwned === false) {
@@ -545,7 +551,7 @@
           if ((state.skippedCourseIds || []).length &&
               !state.pending.faceRetry && faceRequestKey !== key) {
             const result = await message("retryFaces");
-            if (stopped || root.document !== portalDocument || root.location.href !== url.href ||
+            if (interrupted() || root.document !== portalDocument || root.location.href !== url.href ||
                 userStopped() || documents().some(riskRequired)) return;
             if (result.status !== "ok") {
               retryAt = Date.now() + 10000;
@@ -560,7 +566,7 @@
           }
           if (emptyNoticeKey === key) return;
           const result = await message("empty");
-          if (stopped || userStopped() || documents().some(riskRequired)) return;
+          if (interrupted() || userStopped() || documents().some(riskRequired)) return;
           if (result.status !== "ok") {
             retryAt = Date.now() + 10000;
             return;
@@ -577,9 +583,9 @@
         emptyNoticeKey = null;
         portalRender = null;
         const claim = await message("claim", { courseId: candidate.courseId });
-        if (claim.status === "ok" && claim.claimed) {
+        if (!interrupted() && claim.status === "ok" && claim.claimed) {
           show("正在进入《" + candidate.title + "》");
-          if (stopped || root.document !== portalDocument || root.location.href !== url.href ||
+          if (root.document !== portalDocument || root.location.href !== url.href ||
               userStopped() || documents().some(riskRequired)) return;
           await message("open", { courseId: candidate.courseId, href: candidate.href });
         }
@@ -590,11 +596,13 @@
       if (isTop && studyPage(url.href) &&
           (stopReason() === "faceCaptureCourse" || documents().some(faceRequired))) {
         if (!documents().some(faceRequired) && await faceReentryAllowed()) {
-          if (root.__afkPlaybackRuntime?.resumeFaceReentry?.() === true) return;
+          if (!interrupted() && root.__afkPlaybackRuntime?.resumeFaceReentry?.() === true) return;
         }
+        if (interrupted()) return;
         pauseMedia();
         show("这门课需要人脸验证，正在跳到下一门课程");
         const result = await message("face");
+        if (interrupted()) return;
         if (result.status !== "ok") {
           retryAt = Date.now() + 10000;
           show("正在等待课程切换连接");
@@ -606,7 +614,7 @@
       if (!isTop && !catalogChild) return;
       const courseDocument = root.document;
       const state = await message("status");
-      if (stopped || root.document !== courseDocument || root.location.href !== url.href ||
+      if (interrupted() || root.document !== courseDocument || root.location.href !== url.href ||
           userStopped() || documents().some(riskRequired)) return;
       if (state.status !== "ok") return;
       if ((state.pending?.phase === "opening" && state.pending.selectedCourseId === id) ||
@@ -628,6 +636,7 @@
         const result = await message("noContent", {
           courseId: id, reason: empty.emptyReason, ...(currentEmpty ? { initialize: true } : {})
         });
+        if (interrupted()) return;
         if (result.status === "ok") {
           observedCourseAttempts.add(id);
           emptyCourseSentKey = empty.key;
@@ -660,17 +669,17 @@
       if (userStopped() || documents().some(riskRequired)) return;
       const entry = chapterEntry(root.document, id);
       await openChapter(entry, id, state.pending.startedAt, isTop);
-    } finally { busy = false; }
+    } finally { if (generation === lifecycle) busy = false; }
   }
   root.__afkCourseNavigation = Object.freeze({
     courseCandidates, faceRequired, chapterEntry, evaluate, advance, faceReentryAllowed,
-    stop: () => { stopped = true; if (timer !== null) root.clearInterval(timer); }
+    stop: () => { stopped = true; suspend(); }
   });
   root.chrome.runtime.onMessage?.addListener((request, sender, reply) => {
     if (request?.type === "courseContentGate") {
       const empty = emptyContentCertificate();
       reply({
-        allowed: !stopped && !userStopped() && !documents().some(riskRequired),
+        allowed: !inactive() && !userStopped() && !documents().some(riskRequired),
         page: root.location.href,
         courseId: empty?.courseId || courseId(root.location.href),
         confirmedEmpty: empty?.confirmedEmpty === true,
@@ -690,7 +699,7 @@
         root.__afkPlaybackRuntime?.returnAllowed?.(playback?.playbackStopReason) === true;
     } catch {}
     reply({
-      allowed: !stopped && !userStopped() && !documents().some(riskRequired),
+      allowed: !inactive() && !userStopped() && !documents().some(riskRequired),
       page: root.location.href,
       courseId: playback?.courseId || courseId(root.location.href),
       playbackStopped: playback?.playbackStopped === true,
@@ -702,10 +711,22 @@
     });
     return false;
   });
-  timer = root.setInterval(() => { void evaluate().catch(() => {}); }, POLL_MS);
-  if (root.addEventListener) root.addEventListener("pagehide", () => {
-    stopped = true;
-    root.clearInterval(timer);
-  }, { once: true });
-  void evaluate().catch(() => {});
+  function suspend() {
+    if (suspended) return;
+    suspended = true;
+    lifecycle += 1;
+    busy = false;
+    if (timer !== null) root.clearInterval(timer);
+    timer = null;
+  }
+  function start() {
+    suspended = false;
+    timer = root.setInterval(() => { void evaluate().catch(() => {}); }, POLL_MS);
+    void evaluate().catch(() => {});
+  }
+  root.addEventListener?.("pagehide", suspend);
+  root.addEventListener?.("pageshow", event => {
+    if (event.persisted && suspended && !stopped) start();
+  });
+  start();
 })();

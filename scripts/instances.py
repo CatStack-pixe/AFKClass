@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache, wraps
 from pathlib import Path
@@ -72,7 +73,10 @@ def save_record(name, record):
     path = record_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    with temporary.open('w', encoding='utf-8') as stream:
+        stream.write(json.dumps(record, indent=2) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(temporary, path)
 
 
@@ -84,7 +88,7 @@ def known_names():
         for entry in BASE.iterdir()
         if entry.is_dir()
         and NAME_RE.fullmatch(entry.name)
-        and (entry / "instance.json").is_file()
+        and ((entry / "instance.json").is_file() or (entry / "profile").is_dir())
     )
 
 
@@ -237,6 +241,7 @@ WINDOW_FIX_REASONS = {
     2: 'Edge window handle not valid',
     3: 'ShowWindow/SetWindowPos failed',
 }
+JOB_NAME = re.compile(r'Local\\AFKClass-[0-9a-f]{32}\Z')
 
 
 def log(name, message):
@@ -288,6 +293,30 @@ class _ProcessEntry(ctypes.Structure):
     ]
 
 
+class _StartupInfo(ctypes.Structure):
+    _fields_ = [
+        ('size', ctypes.c_uint32), ('reserved', ctypes.c_wchar_p),
+        ('desktop', ctypes.c_wchar_p), ('title', ctypes.c_wchar_p),
+        ('window', ctypes.c_uint32 * 7), ('flags', ctypes.c_uint32), ('show', ctypes.c_uint16),
+        ('reserved_size', ctypes.c_uint16), ('reserved_bytes', ctypes.c_void_p),
+        ('stdin', ctypes.c_void_p), ('stdout', ctypes.c_void_p), ('stderr', ctypes.c_void_p),
+    ]
+
+
+class _StartupInfoEx(ctypes.Structure):
+    _fields_ = [('info', _StartupInfo), ('attributes', ctypes.c_void_p)]
+
+
+class _ProcessInformation(ctypes.Structure):
+    _fields_ = [('process', ctypes.c_void_p), ('thread', ctypes.c_void_p),
+                ('pid', ctypes.c_uint32), ('tid', ctypes.c_uint32)]
+
+
+class _JobAccounting(ctypes.Structure):
+    _fields_ = [('times', ctypes.c_int64 * 4), ('page_faults', ctypes.c_uint32),
+                ('total', ctypes.c_uint32), ('active', ctypes.c_uint32), ('terminated', ctypes.c_uint32)]
+
+
 @lru_cache(maxsize=1)
 def _winapi():
     """Load the Windows API lazily; importing this module never queries processes."""
@@ -306,12 +335,26 @@ def _winapi():
          [handle, dword, ctypes.c_wchar_p, pointer], ctypes.c_int32),
         (kernel.IsWow64Process, [handle, pointer], ctypes.c_int32),
         (kernel.GetCurrentProcess, [], handle),
+        (kernel.DuplicateHandle, [handle, handle, handle, pointer, dword, ctypes.c_int32, dword], ctypes.c_int32),
         (kernel.ReadProcessMemory,
          [handle, pointer, pointer, ctypes.c_size_t, pointer], ctypes.c_int32),
         (kernel.TerminateProcess, [handle, dword], ctypes.c_int32),
+        (kernel.GetExitCodeProcess, [handle, pointer], ctypes.c_int32),
+        (kernel.CreateJobObjectW, [pointer, ctypes.c_wchar_p], handle),
+        (kernel.OpenJobObjectW, [dword, ctypes.c_int32, ctypes.c_wchar_p], handle),
+        (kernel.QueryInformationJobObject, [handle, dword, pointer, dword, pointer], ctypes.c_int32),
+        (kernel.TerminateJobObject, [handle, dword], ctypes.c_int32),
+        (kernel.IsProcessInJob, [handle, handle, pointer], ctypes.c_int32),
+        (kernel.InitializeProcThreadAttributeList, [pointer, dword, dword, pointer], ctypes.c_int32),
+        (kernel.UpdateProcThreadAttribute,
+         [pointer, dword, ctypes.c_size_t, pointer, ctypes.c_size_t, pointer, pointer], ctypes.c_int32),
+        (kernel.DeleteProcThreadAttributeList, [pointer], None),
+        (kernel.CreateProcessW, [ctypes.c_wchar_p, ctypes.c_wchar_p, pointer, pointer,
+                                 ctypes.c_int32, dword, pointer, ctypes.c_wchar_p, pointer, pointer], ctypes.c_int32),
         (kernel.CreateToolhelp32Snapshot, [dword, dword], handle),
         (kernel.Process32FirstW, [handle, pointer], ctypes.c_int32),
         (kernel.Process32NextW, [handle, pointer], ctypes.c_int32),
+        (kernel.ProcessIdToSessionId, [dword, pointer], ctypes.c_int32),
         (kernel.LocalFree, [pointer], pointer),
         (ntdll.NtQueryInformationProcess,
          [handle, dword, pointer, dword, pointer], ctypes.c_int32),
@@ -435,6 +478,17 @@ class _WindowsProcess:
             raise _api_error('process termination wait')
         return True
 
+    def poll(self):
+        if self.alive():
+            return None
+        code = ctypes.c_uint32()
+        if not self.api.kernel.GetExitCodeProcess(self.handle, ctypes.byref(code)):
+            raise _api_error('process exit code')
+        return code.value
+
+    def close(self):
+        self.api.kernel.CloseHandle(self.handle)
+
 
 def _command_line_arguments(api, text):
     count = ctypes.c_int()
@@ -474,11 +528,12 @@ def _profile_argument(arguments):
     for index, argument in enumerate(arguments[1:], 1):
         if argument == '--':
             break
-        if argument == '--type' or argument.startswith('--type='):
+        switch = argument.split('=', 1)[0].lower()
+        if switch == '--type':
             return None  # A renderer/utility process is never the browser owner.
-        if argument.startswith('--user-data-dir='):
+        if switch == '--user-data-dir' and '=' in argument:
             values.append(argument.split('=', 1)[1])
-        elif argument == '--user-data-dir':
+        elif switch == '--user-data-dir':
             values.append(arguments[index + 1] if index + 1 < len(arguments) else '')
     return values[0] if len(values) == 1 and values[0] else None
 
@@ -509,7 +564,7 @@ def pid_is_edge(pid, profile, created):
         return process is not None and _matches_instance(process, profile, created)
 
 
-def _process_tree():
+def _process_tree(image=None):
     api = _winapi()
     snapshot = api.kernel.CreateToolhelp32Snapshot(2, 0)
     if snapshot == ctypes.c_void_p(-1).value or not snapshot:
@@ -520,7 +575,8 @@ def _process_tree():
         entries = []
         found = api.kernel.Process32FirstW(snapshot, ctypes.byref(entry))
         while found:
-            entries.append((entry.pid, entry.parent))
+            if image is None or entry.name.lower() == image:
+                entries.append((entry.pid, entry.parent))
             found = api.kernel.Process32NextW(snapshot, ctypes.byref(entry))
         if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
             raise _api_error('process tree enumeration')
@@ -529,11 +585,204 @@ def _process_tree():
         api.kernel.CloseHandle(snapshot)
 
 
-def launch_edge(name, paths, url):
+def _profile_owner(profile):
+    if not profile.exists():
+        return None
+    # An Edge process can exit between Toolhelp enumeration and a command-line
+    # query. Rescan before treating an uncertain result as a blocked instance.
+    for attempt in range(3):
+        try:
+            return _discover_profile_owner(profile)
+        except ProcessQueryError:
+            if attempt == 2:
+                raise
+            time.sleep(0.15)
+
+
+def _discover_profile_owner(profile):
+    kernel = _winapi().kernel
+    current_session = ctypes.c_uint32()
+    if not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(current_session)):
+        raise _api_error('instance session query')
+    owners = []
+    for pid, _ in _process_tree(image='msedge.exe'):
+        session = ctypes.c_uint32()
+        if not kernel.ProcessIdToSessionId(pid, ctypes.byref(session)):
+            if ctypes.get_last_error() == 87:  # The process exited.
+                continue
+            raise _api_error('Edge session query')
+        if session.value != current_session.value:
+            continue
+        with _open_process(pid) as process:
+            if process is None:
+                continue
+            try:
+                actual = _profile_argument(process.arguments())
+                if actual is not None and _normal_profile(actual) == _normal_profile(profile) and process.alive():
+                    if ntpath.basename(process.image()).lower() == 'msedge.exe':
+                        owners.append((pid, process.created()))
+            except ProcessQueryError:
+                if process.alive():
+                    raise
+    if len(owners) > 1:
+        raise ProcessQueryError('multiple Edge owners found for the instance profile')
+    return owners[0] if owners else None
+
+
+@contextmanager
+def _open_job(name):
+    if name is None:
+        yield None
+        return
+    if not isinstance(name, str) or not JOB_NAME.fullmatch(name):
+        raise ProcessQueryError('invalid instance job name')
+    kernel = _winapi().kernel
+    handle = kernel.OpenJobObjectW(0x0004 | 0x0008, False, name)  # QUERY | TERMINATE
+    if not handle:
+        if ctypes.get_last_error() == 2:  # ERROR_FILE_NOT_FOUND
+            yield None
+            return
+        raise _api_error('open instance job')
+    try:
+        yield handle
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _job_active(handle):
+    if handle is None:
+        return False
+    information = _JobAccounting()
+    if not _winapi().kernel.QueryInformationJobObject(
+        handle, 1, ctypes.byref(information), ctypes.sizeof(information), None
+    ):
+        raise _api_error('query instance job')
+    return information.active != 0
+
+
+def _stop_job(handle):
+    if not _job_active(handle):
+        return True
+    kernel = _winapi().kernel
+    with ExitStack() as stack:
+        processes = []
+        for pid in _job_pids(handle):
+            process = kernel.OpenProcess(0x1000 | 0x100000, False, pid)  # QUERY_LIMITED | SYNCHRONIZE
+            if not process:
+                if ctypes.get_last_error() == 87:
+                    continue
+                raise _api_error('open Edge job member')
+            stack.callback(kernel.CloseHandle, process)
+            belongs = ctypes.c_int32()
+            if not kernel.IsProcessInJob(process, handle, ctypes.byref(belongs)):
+                raise _api_error('check Edge job member')
+            if belongs.value:
+                processes.append(process)
+        if not kernel.TerminateJobObject(handle, 1):
+            raise _api_error('terminate instance job')
+        deadline = time.monotonic() + 10
+        for process in processes:
+            if kernel.WaitForSingleObject(process, max(0, int((deadline - time.monotonic()) * 1000))) != 0:
+                return False
+        while _job_active(handle):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    return True
+
+
+def _job_pids(handle):
+    kernel = _winapi().kernel
+    width = ctypes.sizeof(ctypes.c_size_t)
+    capacity = 32
+    while capacity <= 8192:
+        buffer = ctypes.create_string_buffer(8 + capacity * width)
+        if kernel.QueryInformationJobObject(handle, 3, buffer, ctypes.sizeof(buffer), None):
+            count = ctypes.c_uint32.from_buffer(buffer, 4).value
+            return list((ctypes.c_size_t * count).from_buffer(buffer, 8))
+        if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+            raise _api_error('enumerate Edge job members')
+        capacity *= 2
+    raise ProcessQueryError('Edge job member list exceeded the supported size')
+
+
+def _keep_job_open(handle):
+    # Windows may remove the name when the last handle closes even while
+    # its processes still reference the job. The keeper owns a query handle.
+    try:
+        deadline = time.monotonic() + 15
+        while not _job_active(handle) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        while _job_active(handle):
+            time.sleep(0.5)
+    finally:
+        _winapi().kernel.CloseHandle(handle)
+    return 0
+
+
+def _launch_in_job(command, job_name, output):
+    """Assign the named job during CreateProcess, before Edge can spawn children."""
+    import msvcrt
+
+    api = _winapi()
+    kernel = api.kernel
+    ctypes.set_last_error(0)
+    job = kernel.CreateJobObjectW(None, job_name)
+    if not job:
+        raise _api_error('create instance job')
+    with ExitStack() as stack:
+        stack.callback(kernel.CloseHandle, job)
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            raise ProcessQueryError('instance job name already exists')
+        keeper_handle = ctypes.c_void_p()
+        local_process = kernel.GetCurrentProcess()
+        if not kernel.DuplicateHandle(local_process, job, local_process, ctypes.byref(keeper_handle),
+                                      0x0004, True, 0):  # JOB_OBJECT_QUERY
+            raise _api_error('duplicate instance job for keeper')
+        stack.callback(kernel.CloseHandle, keeper_handle.value)
+        keeper_info = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [keeper_handle.value]})
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), '--keep-instance-job', str(keeper_handle.value)],
+            startupinfo=keeper_info, creationflags=DETACHED, close_fds=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        devnull = stack.enter_context(open(os.devnull, 'rb'))
+        logs = (msvcrt.get_osfhandle(devnull.fileno()), msvcrt.get_osfhandle(output.fileno()))
+        handles = (ctypes.c_void_p * 3)(*logs, keeper_handle.value)
+        for handle in logs:
+            os.set_handle_inheritable(handle, True)
+            stack.callback(os.set_handle_inheritable, handle, False)
+        jobs = (ctypes.c_void_p * 1)(job)
+        size = ctypes.c_size_t()
+        kernel.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+        attributes = ctypes.create_string_buffer(size.value)
+        if not kernel.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)):
+            raise _api_error('initialize Edge startup attributes')
+        stack.callback(kernel.DeleteProcThreadAttributeList, attributes)
+        for attribute, values in ((0x20002, handles), (0x2000D, jobs)):  # HANDLE_LIST, JOB_LIST
+            if not kernel.UpdateProcThreadAttribute(attributes, 0, attribute, values,
+                                                     ctypes.sizeof(values), None, None):
+                raise _api_error('set Edge startup attributes')
+        startup = _StartupInfoEx()
+        startup.info.size = ctypes.sizeof(startup)
+        startup.info.flags = 0x100  # STARTF_USESTDHANDLES
+        startup.info.stdin, startup.info.stdout = logs
+        startup.info.stderr = startup.info.stdout
+        startup.attributes = ctypes.addressof(attributes)
+        process = _ProcessInformation()
+        command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+        if not kernel.CreateProcessW(command[0], command_line, None, None, True,
+                                     DETACHED | 0x80000, None, None,  # EXTENDED_STARTUPINFO_PRESENT
+                                     ctypes.byref(startup), ctypes.byref(process)):
+            raise _api_error('start Edge in instance job')
+        kernel.CloseHandle(process.thread)
+        return _WindowsProcess(api, process.process, process.pid)
+
+
+def launch_edge(name, paths, url, *, job_name):
     """Start Edge on the instance's private profile and staged extension.
 
-    Returns the retained Popen object. Raises RuntimeError when Edge is missing
-    or exits immediately.
+    Returns a handle to the original process.
     """
     edge = find_edge()
     if edge is None:
@@ -549,61 +798,68 @@ def launch_edge(name, paths, url):
         url,
     ]
     with open(paths['logs'] / 'edge.log', 'ab') as output:
-        process = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=output,
-            stderr=subprocess.STDOUT, creationflags=DETACHED, close_fds=True,
-        )
-    try:
-        time.sleep(2)
-        if process.poll() is not None:
-            raise RuntimeError(f'Edge exited immediately with code {process.poll()}')
-        return process
-    except BaseException:
-        if process.poll() is None:
-            process.kill()  # Popen retains the original process handle on Windows.
-            process.wait(timeout=10)
-        raise
+        return _launch_in_job(command, job_name, output)
 
 
-def stop_edge(pid, profile, created):
+def stop_edge(pid, profile, created, *, survivors=(), save_survivors=None):
     """Stop a verified instance and descendants using retained process handles."""
-    if pid is None:
+    if pid is None and not survivors:
         return True
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
         raise ProcessQueryError('invalid recorded process id')
     with ExitStack() as stack:
-        root = stack.enter_context(_open_process(pid, terminate=True))
-        if root is None or not _matches_instance(root, profile, created):
+        processes = {}
+        root = stack.enter_context(_open_process(pid, terminate=True)) if pid is not None else None
+        root_live = root is not None and _matches_instance(root, profile, created)
+        if root_live:
+            processes[pid] = root
+        for child_pid, born in survivors:
+            if type(child_pid) is not int or child_pid <= 0 or type(born) is not int or born <= 0:
+                raise ProcessQueryError('invalid recorded descendant identity')
+            child = stack.enter_context(_open_process(child_pid, terminate=True, command_line=False))
+            if child is not None and child.created() == born:
+                processes[child_pid] = child
+        if not processes:
             return True
-        # Keep every checked parent and child handle open through termination.
-        pending = _process_tree()
-        processes = {pid: root}
-        while pending:
-            remaining = []
-            added = False
-            for child_pid, parent_pid in pending:
-                if child_pid in processes or child_pid == parent_pid:
-                    continue
-                parent = processes.get(parent_pid)
-                if parent is None:
-                    remaining.append((child_pid, parent_pid))
-                    continue
-                child = stack.enter_context(_open_process(
-                    child_pid, terminate=True, command_line=False
-                ))
-                if (child is not None and child.parent() == parent_pid
-                        and child.created() >= parent.created()):
-                    processes[child_pid] = child
-                    added = True
-            if not added:
-                break
-            pending = remaining
-        # Parents enter the dictionary before their descendants. Keep every
-        # unprocessed ancestor alive if a descendant fails, so stop can retry.
-        for process in reversed(list(processes.values())):
-            if not process.terminate():
-                return False
-        return True
+        checked = set(processes)
+        terminated = set()
+        # Existing instances may predate job objects. Keep handles through
+        # the final sweep, including those of parents that just exited.
+        for _ in range(12):
+            pending = _process_tree()
+            while pending:
+                remaining = []
+                for child_pid, parent_pid in pending:
+                    if child_pid in checked or child_pid == parent_pid:
+                        continue
+                    if parent_pid not in processes:
+                        remaining.append((child_pid, parent_pid))
+                        continue
+                    child = stack.enter_context(_open_process(child_pid, terminate=True, command_line=False))
+                    if child is not None:
+                        checked.add(child_pid)
+                        if child.parent() == parent_pid and child.created() >= processes[parent_pid].created():
+                            processes[child_pid] = child
+                if len(remaining) == len(pending):
+                    break
+                pending = remaining
+            children = [process for key, process in reversed(processes.items())
+                        if key not in terminated and (key != pid or not root_live)]
+            if children:
+                if not root_live and save_survivors is not None:
+                    save_survivors([(child.pid, child.created()) for child in children])
+                for child in children:
+                    if not child.terminate():
+                        return False
+                    terminated.add(child.pid)
+            elif root_live:
+                if not root.terminate():
+                    return False
+                root_live = False
+                terminated.add(pid)
+            else:
+                return True
+        return False
 
 
 def _launched_identity(process, profile):
@@ -616,23 +872,30 @@ def _launched_identity(process, profile):
         return created
 
 
-def _rollback_launch(name, process, profile, created):
+def _rollback_launch(name, process, profile, created, job_name=None):
     try:
-        if created is not None and not stop_edge(process.pid, profile, created):
-            log(name, 'startup rollback did not stop the complete process tree')
+        with _open_job(job_name) as job:
+            if job is not None:
+                if not _stop_job(job):
+                    log(name, 'startup rollback did not stop the complete job')
+            elif created is not None and not stop_edge(process.pid, profile, created):
+                log(name, 'startup rollback did not stop the complete process tree')
     except (OSError, RuntimeError) as error:
         log(name, f'startup rollback query failed: {error}')
     finally:
         # Even if querying fails, this handle still belongs to our own Popen.
         if process.poll() is None:
             try:
-                process.kill()
-                process.wait(timeout=10)
+                if isinstance(process, _WindowsProcess):
+                    process.terminate()
+                else:
+                    process.kill()
+                    process.wait(timeout=10)
             except (OSError, subprocess.SubprocessError) as error:
                 log(name, f'startup rollback failed for launched Edge: {error}')
 
 
-def apply_window_fix(name, paths):
+def apply_window_fix(name, pid, created):
     """Best effort: maximize the instance's Edge window and make it topmost.
 
     Never raises and never blocks longer than WINDOW_FIX_TIMEOUT_S plus one
@@ -650,7 +913,7 @@ def apply_window_fix(name, paths):
         return False
     command = [
         shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', str(HELPER), '-UserDataDir', str(paths['profile']),
+        '-File', str(HELPER), '-EdgeProcessId', str(pid), '-CreationTime', str(created),
     ]
     deadline = time.monotonic() + WINDOW_FIX_TIMEOUT_S
     attempt = 0
@@ -659,7 +922,7 @@ def apply_window_fix(name, paths):
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True, errors='replace',
-                timeout=60, creationflags=NO_WINDOW,
+                timeout=max(1, min(5, deadline - time.monotonic())), creationflags=NO_WINDOW,
             )
         except Exception as error:  # best effort: playback must not depend on this
             log(name, f'window fix could not run: {error}')
@@ -674,7 +937,7 @@ def apply_window_fix(name, paths):
             detail = output or ' '.join((result.stderr or '').split())
             log(name, f'window fix failed after {attempt} attempt(s): {reason}. {detail}')
             return False
-        time.sleep(WINDOW_FIX_RETRY_S)
+        time.sleep(min(WINDOW_FIX_RETRY_S, max(0, deadline - time.monotonic())))
 
 
 # === SECTION: commands (start, stop, status) ===
@@ -687,6 +950,23 @@ def resolve_names(requested):
         return None
 
 
+def instance_owner(record, profile):
+    pid, created = record.get('pid'), record.get('process_created')
+    if pid_is_edge(pid, profile, created):
+        return pid, created
+    return _profile_owner(profile)
+
+
+def starting_record(name, paths, url, port, job_name):
+    return {
+        'name': name, 'pid': None, 'process_created': None, 'job_name': job_name,
+        'lifecycle': 'starting', 'bridge_port': port,
+        'bridge': 'port reserved only; bridge must be started separately',
+        'url': url, 'started_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+        **{key: str(paths[key]) for key in ('profile', 'extension', 'state', 'logs')},
+    }
+
+
 @_manager_operation
 def cmd_start(args):
     names = resolve_names(args.names)
@@ -697,33 +977,42 @@ def cmd_start(args):
     for name in names:
         process = None
         created = None
+        job_name = None
         committed = False
+        target = None
         try:
             record = load_record(name) or {}
-            pid = record.get('pid')
             paths = instance_paths(name)
-            if pid_is_edge(pid, paths['profile'], record.get('process_created')):
-                port = record.get('bridge_port')
-                log(name, f'already running (pid {pid}, reserved bridge port {port}); leaving it untouched')
+            target = instance_owner(record, paths['profile'])
+            with _open_job(record.get('job_name')) as job:
+                active = _job_active(job)
+            if target:
+                pid, created = target
+                if pid != record.get('pid') or created != record.get('process_created'):
+                    repaired = record or starting_record(name, paths, args.url, allocate_bridge_port(name), None)
+                    save_record(name, dict(repaired, pid=pid, process_created=created, lifecycle='running'))
+                log(name, f'already running (pid {pid}); leaving the staged extension untouched')
+            elif active or record.get('survivors'):
+                log(name, 'the previous browser job still has processes; stop the instance before restarting')
+                failures += 1
             else:
                 port = allocate_bridge_port(name)
                 paths = stage_instance(name)
-                process = launch_edge(name, paths, args.url)
-                pid = process.pid
-                created = _launched_identity(process, paths['profile'])
-                save_record(name, {
-                    'name': name,
-                    'pid': pid,
-                    'process_created': created,
-                    'bridge_port': port,
-                    'bridge': 'port reserved only; bridge must be started separately',
-                    'url': args.url,
-                    'started_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
-                    'profile': str(paths['profile']),
-                    'extension': str(paths['extension']),
-                    'state': str(paths['state']),
-                    'logs': str(paths['logs']),
-                })
+                job_name = 'Local\\AFKClass-' + uuid.uuid4().hex
+                startup = starting_record(name, paths, args.url, port, job_name)
+                save_record(name, startup)
+                process = launch_edge(name, paths, args.url, job_name=job_name)
+                if isinstance(process, _WindowsProcess):
+                    time.sleep(2)
+                try:
+                    pid, created = process.pid, _launched_identity(process, paths['profile'])
+                except ProcessQueryError:
+                    recovered = _profile_owner(paths['profile'])
+                    if recovered is None:
+                        raise
+                    pid, created = recovered
+                save_record(name, dict(startup, pid=pid, process_created=created, lifecycle='running'))
+                target = (pid, created)
                 committed = True
                 log(name, f'started Edge pid {pid}, reserved bridge port {port}')
         except (OSError, RuntimeError, ValueError) as error:
@@ -731,10 +1020,15 @@ def cmd_start(args):
             log(name, f'start failed: {error}')
             continue
         finally:
-            if process is not None and not committed:
-                _rollback_launch(name, process, paths['profile'], created)
-        if not args.no_window_fix:
-            apply_window_fix(name, paths)
+            if process is not None:
+                try:
+                    if not committed:
+                        _rollback_launch(name, process, paths['profile'], created, job_name)
+                finally:
+                    if isinstance(process, _WindowsProcess):
+                        process.close()
+        if not args.no_window_fix and target and target[1] is not None:
+            apply_window_fix(name, *target)
     return 1 if failures else 0
 
 
@@ -750,19 +1044,33 @@ def cmd_stop(args):
     for name in names:
         try:
             record = load_record(name)
-            if record is None:
+            profile = instance_paths(name)['profile']
+            if record is None and not profile.is_dir():
                 print(f'[{name}] unknown instance', file=sys.stderr)
                 failures += 1
                 continue
-            pid = record.get('pid')
-            profile = instance_paths(name)['profile']
-            created = record.get('process_created')
-            was_running = pid_is_edge(pid, profile, created)
-            if not stop_edge(pid, profile, created):
-                failures += 1
-                log(name, f'could not stop Edge pid {pid}')
+            record = record or {}
+            survivors = record.get('survivors') or []
+            if record.get('lifecycle') == 'stopped' and not survivors:
+                log(name, 'was not running')
                 continue
-            updated = dict(record, pid=None, stopped_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+            with _open_job(record.get('job_name')) as job:
+                if _job_active(job):
+                    was_running = True
+                    stopped = _stop_job(job)
+                else:
+                    target = instance_owner(record, profile)
+                    pid, created = target or (None, None)
+                    was_running = bool(target or survivors)
+                    stopped = stop_edge(pid, profile, created, survivors=survivors,
+                                        save_survivors=lambda value: save_record(name, dict(record, survivors=value)))
+            if not stopped:
+                failures += 1
+                log(name, 'could not stop every process in the Edge instance')
+                continue
+            updated = dict(record, pid=None, process_created=None, job_name=None,
+                           lifecycle='stopped', stopped_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+            updated.pop('survivors', None)
             save_record(name, updated)
             log(name, 'stopped' if was_running else 'was not running')
         except (OSError, RuntimeError, ValueError) as error:
@@ -784,25 +1092,26 @@ def cmd_status(args):
     for name in names:
         try:
             record = load_record(name)
-            pid = record.get('pid') if record else None
-            running = record is not None and pid_is_edge(
-                pid, instance_paths(name)['profile'], record.get('process_created')
-            )
+            profile = instance_paths(name)['profile']
+            if record is None and not profile.is_dir():
+                print(row.format(name, 'unknown', '-', '-', '-'))
+                missing += 1
+                continue
+            record = record or {}
+            target = None if record.get('lifecycle') == 'stopped' else instance_owner(record, profile)
+            with _open_job(record.get('job_name')) as job:
+                active = _job_active(job)
         except (OSError, RuntimeError, ValueError) as error:
             print(row.format(name, 'error', '-', '-', '-'))
             print(f'[{name}] status query failed: {error}', file=sys.stderr)
             missing += 1
             continue
-        if record is None:
-            print(row.format(name, 'unknown', '-', '-', '-'))
-            missing += 1
-            continue
         print(row.format(
             name,
-            'running' if running else 'stopped',
-            str(pid) if running else '-',
+            'running' if target else 'pending' if active or record.get('survivors') else 'stopped',
+            str(target[0]) if target else '-',
             str(record.get('bridge_port') or '-'),
-            record.get('profile') or '-',
+            record.get('profile') or str(profile),
         ))
     return 1 if missing else 0
 
@@ -846,6 +1155,8 @@ def interactive_menu():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) == 2 and argv[0] == '--keep-instance-job' and argv[1].isdigit():
+        return _keep_job_open(int(argv[1]))
     if argv == ["--menu"]:
         return interactive_menu()
     parser = argparse.ArgumentParser(

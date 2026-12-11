@@ -298,7 +298,8 @@ function environment({ href = STUDY, nodes = [], responder,
         if (item.dueAt <= now) { timeouts.delete(id); item.callback(); }
       }
     },
-    pagehide() { events.get("pagehide")?.(); }
+    pagehide() { events.get("pagehide")?.(); },
+    pageshow(persisted) { events.get("pageshow")?.({ persisted }); }
   };
 }
 
@@ -1672,6 +1673,21 @@ test("the module stops evaluating after pagehide", async () => {
   await env.api.evaluate();
   assert.equal(env.intervals.size, 0);
   assert.deepEqual(env.calls, []);
+});
+
+test("restoring a cached page restarts exactly one navigation poller", async () => {
+  const env = environment({ nodes: [facePrompt()] });
+  env.pagehide();
+  env.pageshow(false);
+  assert.equal(env.intervals.size, 0);
+  env.pageshow(true);
+  env.pageshow(true);
+  await env.poll();
+  assert.equal(env.intervals.size, 1);
+  assert.deepEqual(actions(env), ["face"]);
+  env.api.stop();
+  env.pageshow(true);
+  assert.equal(env.intervals.size, 0);
 });
 
 test("late empty content on the selected study page retains the attempt until it can skip", async () => {

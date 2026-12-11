@@ -5,7 +5,13 @@ if (typeof importScripts === "function") importScripts("course_navigation_backgr
 
 const EXAM = /exam|kaoshi|考试/i;
 const TYPES = new Set(["single", "multiple", "true_false"]);
-const JOB_TIMEOUT_MS = 650000;
+const JOB_OWNERSHIP_MS = 45 * 60 * 1000;
+const VIDEO_QUIZ_ENABLED = "afk-video-quiz-enabled";
+const RETRYABLE_JOBS = new Set([
+  "job_storage_unavailable", "script_cache_unavailable", "codex_login_required",
+  "cached_question_invalid", "job_result_invalid", "script_record_invalidated", "solver_busy", "solver_timeout"
+]);
+const RETRYABLE_LECTURES = new Set(["download_timeout", "download_unavailable", "lecture_busy", "storage_failed"]);
 let configuration;
 const ownedJobs = new Map();
 const ownedLectures = new Map();
@@ -73,6 +79,19 @@ function parentChapterContext(value) {
     new Set(chapters.map(([key]) => key.toLowerCase())).size === chapters.length;
 }
 
+function answerScope(value) {
+  const url = new URL(value);
+  const ids = new Map();
+  for (const [name, id] of url.searchParams) {
+    const key = name.toLowerCase() === "clazzid" ? "classid" : name.toLowerCase();
+    if (!/^(?:courseid|classid|chapterid|knowledgeid)$/.test(key)) continue;
+    if (!/^\d{1,32}$/.test(id) || (ids.has(key) && ids.get(key) !== id)) return null;
+    ids.set(key, id);
+  }
+  return ids.size ? url.origin + url.pathname + "?" +
+    [...ids].sort().map(([key, id]) => `${key}=${id}`).join("&") : "";
+}
+
 function browserFrames(tabId) {
   return new Promise(resolve => {
     let done = false;
@@ -124,15 +143,10 @@ async function trustedFrameScope(sender) {
     if (frame.frameId === 0) {
       if (frame.parentFrameId !== -1 || frame.url !== sender.tab.url ||
           (frameId !== 0 && !parentChapterContext(frame.url))) return null;
+      const scope = answerScope(frame.url);
+      if (scope === null) return null;
       return { tab: sender.tab.id, frame: frameId, page: current.url,
-        answerScope: (() => {
-          const url = new URL(frame.url);
-          const ids = [...url.searchParams].filter(([key, value]) =>
-            /^(?:courseid|classid|chapterid|knowledgeid)$/i.test(key) && /^\d+$/.test(value));
-          return ids.length ? url.origin + url.pathname + "?" +
-            ids.map(([key, value]) => `${key.toLowerCase()}=${value}`).sort().join("&") : "";
-        })(),
-        parentChapterCertified: parentChapterContext(frame.url) };
+        answerScope: scope, parentChapterCertified: parentChapterContext(frame.url) };
     }
     if (!Number.isInteger(frame.parentFrameId) || frame.parentFrameId < 0) return null;
     frame = byId.get(frame.parentFrameId);
@@ -202,10 +216,13 @@ function validQuestion(question) {
   return true;
 }
 
-function questionAutomationAllowed(value) {
+async function questionAutomationAllowed(value) {
   const policy = globalThis.__afkQuestionPolicy;
   const video = new URL(value).pathname === "/ananas/modules/video/index.html";
-  return video ? policy?.videoQuiz !== false : policy?.chapterHomework !== false;
+  if (!video) return policy?.chapterHomework !== false;
+  if (policy?.videoQuiz === false) return false;
+  const stored = await chrome.storage.local.get(VIDEO_QUIZ_ENABLED);
+  return stored[VIDEO_QUIZ_ENABLED] !== false;
 }
 
 class TemporaryBridgeError extends Error {}
@@ -231,7 +248,8 @@ async function bridgeFetch(path, body, timeout) {
       throw error;
     }
     if (!response.ok) {
-      if ([408, 429, 500, 502, 503, 504].includes(response.status)) throw new TemporaryBridgeError();
+      if ([408, 429, 500, 502, 503, 504].includes(response.status) ||
+          (response.status === 404 && path.startsWith("/jobs/"))) throw new TemporaryBridgeError();
       throw new Error("bridge");
     }
     try {
@@ -254,6 +272,10 @@ function jobResult(result, needsJob) {
   const reply = { status: result.status };
   if (["script", "ai"].includes(result.source)) reply.source = result.source;
   if (needsJob) reply.job_id = result.job_id;
+  if (result.status === "pending" && ["queued", "running"].includes(result.phase)) reply.phase = result.phase;
+  if (result.status === "hold" && RETRYABLE_JOBS.has(result.reason)) {
+    Object.assign(reply, { reason: result.reason, retryable: true });
+  }
   if (result.status === "approve") {
     if (!Array.isArray(result.answer) || !result.answer.length ||
         !result.answer.every(id => typeof id === "string")) return { status: "hold" };
@@ -267,8 +289,12 @@ function lectureResult(result) {
       typeof result.lecture_id !== "string" || !/^[a-f0-9]{64}$/.test(result.lecture_id)) {
     return { status: "hold" };
   }
-  return { status: result.status, lecture_id: result.lecture_id,
+  const reply = { status: result.status, lecture_id: result.lecture_id,
     progress: Number.isFinite(result.progress) ? Math.max(0, Math.min(100, result.progress)) : 0 };
+  if (result.status === "hold" && RETRYABLE_LECTURES.has(result.reason)) {
+    Object.assign(reply, { reason: result.reason, retryable: true });
+  }
+  return reply;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -297,14 +323,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message.type === "health") {
-        const result = await bridgeFetch("/health", null, 35000);
+        const result = await bridgeFetch("/health", null, 10000);
         sendResponse({
-          status: ["ready", "login_required"].includes(result.status) ? result.status : "unavailable",
+          status: ["ready", "checking", "login_required"].includes(result.status) ? result.status : "unavailable",
           scope
         });
         return;
       }
-      if (!questionAutomationAllowed(activePage)) {
+      if (!await questionAutomationAllowed(activePage) || navigationVersion(sender) !== version) {
         sendResponse({ status: "hold", reason: "question_type_paused" });
         return;
       }
@@ -402,6 +428,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
         question.options = question.options.map(({ id, text }) => ({ id, text }));
         question.scope = trusted.answerScope;
+        question.text_format = "visible-dom-v1";
         if (message.question.lecture_id !== undefined) {
           const id = message.question.lecture_id;
           const owned = typeof id === "string" ? ownedLectures.get(jobOwner(sender, id)) : null;
@@ -430,7 +457,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (record.expiry <= Date.now()) ownedJobs.delete(key);
           }
           ownedJobs.set(jobOwner(sender, result.job_id), {
-            expiry: Date.now() + JOB_TIMEOUT_MS, page: activePage, scope: trusted.answerScope
+            expiry: Date.now() + JOB_OWNERSHIP_MS, page: activePage, scope: trusted.answerScope
           });
         }
         sendResponse(result);
@@ -438,9 +465,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const owned = typeof message.job_id === "string" ?
         ownedJobs.get(jobOwner(sender, message.job_id)) : null;
-      if (!owned || !/^[a-zA-Z0-9_-]{1,128}$/.test(message.job_id) ||
-          owned.expiry <= Date.now() || owned.page !== activePage || owned.scope !== trusted.answerScope) {
+      if (typeof message.job_id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(message.job_id) ||
+          (owned && (owned.page !== activePage || owned.scope !== trusted.answerScope))) {
         sendResponse({ status: "hold" });
+        return;
+      }
+      if (!owned || owned.expiry <= Date.now()) {
+        sendResponse({ status: "hold", reason: "job_owner_lost", retryable: true });
         return;
       }
       const result = jobResult(await bridgeFetch(`/jobs/${message.job_id}`, null, 10000), false);
@@ -448,8 +479,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } catch (error) {
       // Neither backend errors nor request data are logged or returned to the page.
       sendResponse(message.type === "health" ? { status: "unavailable", scope } :
-        error instanceof TemporaryBridgeError && ["lectureStart", "lecturePoll"].includes(message.type)
-          ? { status: "hold", reason: "lecture_transport_unavailable", retryable: true }
+        error instanceof TemporaryBridgeError && ["lectureStart", "lecturePoll", "solve", "poll"].includes(message.type)
+          ? { status: "hold", reason: message.type.startsWith("lecture") ?
+            "lecture_transport_unavailable" : "job_transport_unavailable", retryable: true }
           : { status: "hold" });
     }
   })();

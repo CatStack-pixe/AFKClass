@@ -9,12 +9,13 @@ const source = fs.readFileSync(path.join(__dirname, "../../extension/content.js"
 const marker = '  if (window === window.top) {\n    const panel = document.createElement("div");';
 assert.equal(source.split(marker).length, 2);
 const instrumented = source.replace(marker, `
-  globalThis.__contentExtractTest = { inferQuestionType, obfuscatedText };
+  globalThis.__contentExtractTest = { inferQuestionType, obfuscatedText: globalThis.__afkQuestionText.obfuscatedText };
   return;
 ` + marker);
 
 function api() {
   const context = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../../extension/question_text.js"), "utf8"), context);
   vm.runInContext(instrumented, context, { filename: "content.js" });
   return context.__contentExtractTest;
 }

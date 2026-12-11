@@ -113,8 +113,10 @@
         !visible(lists[0]) || truncated(titles[0])) return null;
     if ([...container.children].some(child =>
       visible(child) && child !== titles[0] && child !== lists[0])) return null;
-    const stem = text(titles[0]);
-    if (!stem || stem.length < 2 || stem.length > 20000 || !/[\p{L}\p{N}]/u.test(stem)) return null;
+    if (!text(titles[0])) return null;
+    const title = globalThis.__afkQuestionText.capture(titles[0], visible);
+    const stem = title.text;
+    if (title.obfuscated || stem.trim().length < 2 || stem.length > 20000 || !/[\p{L}\p{N}]/u.test(stem)) return null;
     const rows = [...lists[0].children];
     if (rows.length < 2 || rows.length > 20 ||
         rows.some(row => !row.matches("li.ans-videoquiz-opt") || !visible(row)) ||
@@ -139,9 +141,11 @@
       if (input.id && [...document.querySelectorAll("[id]")].filter(node => node.id === input.id).length !== 1) {
         return null;
       }
-      const value = text(labels[0]);
-      if (!value || text(row) !== value || value.length > 20000 || !optionContent(value) ||
-          /^[A-Z][.、:：)）]?$/.test(value)) return null;
+      const label = text(labels[0]);
+      const optionText = globalThis.__afkQuestionText.capture(labels[0], visible);
+      const value = optionText.text;
+      if (!label || text(row) !== label || optionText.obfuscated || value.length > 20000 ||
+          !optionContent(value.trim()) || /^[A-Z][.、:：)）]?$/.test(value.trim())) return null;
       mappings.push({
         id: `videoquiz-option-${option}`, text: value, input, identity: inputIdentity(input)
       });
@@ -150,7 +154,7 @@
         [...document.querySelectorAll(CHOICES)].some(input =>
           input.name === inputs[0].name && input.form === inputs[0].form && !container.contains(input) &&
           !(closedRoots.has(input.closest(".tkTopic")) && !visible(input.closest(".tkTopic"))))) return null;
-    const contents = mappings.map(mapping => optionContent(mapping.text).normalize("NFKC"));
+    const contents = mappings.map(mapping => optionContent(mapping.text.trim()));
     if (new Set(contents).size !== contents.length) return null;
     if (type === "true_false" && (contents.length !== 2 ||
         contents.filter(value => /^(?:正确|对|是|√)$/.test(value)).length !== 1 ||
