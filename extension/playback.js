@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通 · 自动播放下一节
 // @namespace    auto-lesson
-// @version      1.9.8
+// @version      1.9.9
 // @description  在目标站点的学习页面上，依次自动播完视频/音频任务点，播完后推进到下一个任务点
 // @author       auto-lesson
 // @match        https://mooc1.xuexitong.com/mycourse/*
@@ -46,7 +46,7 @@
   // ============================================================
   // 两处都是手工同步的（仓库没有构建链），由 src/tests/version.test.js 断言。
   // 为什么另挂一条常量、而不去读 GM_info.script.version：见 docs/adr/0013。
-  const SCRIPT_VERSION = '1.9.8'
+  const SCRIPT_VERSION = '1.9.9'
 
   // ============================================================
   // 参数（唯一调参处）
@@ -103,6 +103,7 @@
   }
 
   const STOP_REASON = {
+    TASK_IDENTIFICATION_TIMEOUT: 'taskIdentificationTimeout',
     TASK_CONFIRMATION_UNIDENTIFIED: 'taskConfirmationUnidentified',
     USER_STOPPED: 'userStopped',
     LOGIN_RISK_CONTROL: 'loginRiskControl',
@@ -203,6 +204,8 @@
       nonMediaCardTotal: null,
       nonMediaTasksByCard: {}, // 整章所有已检查卡片的未完成非媒体任务 ID，不能仅数末卡
       unknownTasksByCard: {},   // 未识别类型的未完成项可能是播放器，不得当作已检查后跳过
+      unidentifiedCards: {},   // 有视频或音频模块，但平台尚未给出任务编号
+      unidentifiedSince: null,
       emptyCardSince: null,    // 本卡片连续「一个任务点都没有」的起点
       treeUnreadySince: null,  // 章节树连续拿不到的起点（到点就回退到「下一节」，ADR 0010）
       // 树说本节点还有未完成、脚本却一个未完成任务点都没看到的起点（ADR 0011）。
@@ -538,6 +541,8 @@
     // （ADR 0005 / 0007）。它们不参与播放，但要参与「本节点还有没有要做的事」这个判断。
     const unfinished = taskPoints.filter((t) => !t.completed)
     const playable = unfinished.filter(isPlayableUnfinished)
+    const unidentified = page.unidentifiedMediaTask === true
+    const unidentifiedSince = unidentified ? since(mem0.unidentifiedSince, now) : null
     if (taskPoints.some(t => t.kind === KIND.VIDEO || t.kind === KIND.AUDIO)) {
       mem0 = Object.assign({}, mem0, { seenMediaTasks: true })
     }
@@ -546,8 +551,12 @@
         ? mem0.nonMediaTasksByCard : {}
       const previousUnknown = mem0.nonMediaCardTotal === card.total
         ? mem0.unknownTasksByCard : {}
+      const unidentifiedCards = { ...(mem0.nonMediaCardTotal === card.total ? mem0.unidentifiedCards : {}) }
+      if (unidentified) unidentifiedCards[card.active] ??= now
+      else delete unidentifiedCards[card.active]
       mem0 = Object.assign({}, mem0, {
         nonMediaCardTotal: card.total,
+        unidentifiedCards,
         nonMediaTasksByCard: Object.assign({}, previous, {
           [card.active]: unfinished.filter(t =>
             t.kind !== KIND.VIDEO && t.kind !== KIND.AUDIO).map(t => t.id),
@@ -607,13 +616,9 @@
 
     // 5. 卡片账本：可播单元要找遍本节点的全部卡片（DOM 里只有 active 那张的内容）
     let mem = withCardScan(mem0, card, playable.length > 0 || mem0.awaitingMediaEnd,
-      unfinished.length > 0, emptyCardProvisional, current)
-    mem = Object.assign({}, mem, { emptyCardSince })
+      unfinished.length > 0 || unidentified, emptyCardProvisional && !unidentified, current)
+    mem = Object.assign({}, mem, { emptyCardSince, unidentifiedSince })
     const scannedAll = scanCoversNode(mem, card)
-
-    if (page.unidentifiedMediaTask === true) {
-      return wait(mem, pendingOf(PENDING.TASK_IDENTIFICATION, now))
-    }
 
     // 6. 未完成确认框（ADR 0002 / 0005 / 0007）：扫遍全部卡片、未完成的全是**脚本播不了的**
     //    （PPT 或认不出类型），才替用户点确认。
@@ -622,6 +627,8 @@
     //    ⚠️ 这张确认框只在**章节树不可用的回退路径**上会遇到（它由点「下一节」触发，见 ADR 0010）；
     //    树可用时，同一个安全网由有界复查窗口与未完成扫描结果承担。
     if (page.confirmDialogVisible) {
+      const awaitingId = waitForTaskIdentification()
+      if (awaitingId) return awaitingId
       if (mem.advanceRequested && now - mem.advanceRequested.at >= C.UNREADY_TIMEOUT_MS) {
         return stop(mem, STOP_REASON.MEDIA_NOT_FOUND)
       }
@@ -657,7 +664,7 @@
 
     // 7. 本卡片是空的：窗口期内先等；窗口期过了就照卡片账本办 ——
     //    没扫遍本节点的其他卡片就去扫，扫遍了就推进（ADR 0006：只剩资料附件的节点直接推进）
-    if (emptyCardProvisional && !media && !mem.awaitingMediaEnd) {
+    if (emptyCardProvisional && !unidentified && !media && !mem.awaitingMediaEnd) {
       return wait(mem, pendingOf(PENDING.EMPTY_CARD, emptyCardSince + C.EMPTY_CARD_GRACE_MS))
     }
     if (taskPoints.length === 0 && !media && !mem.awaitingMediaEnd) return locateOrAdvance()
@@ -889,8 +896,21 @@
     function locateOrAdvance() {
       if (mem.awaitingMediaEnd) return waitForPlayable(null)
       if (playable.length > 0) return waitForPlayable(null)
+      if (!validCard(card) && unidentified) return waitForTaskIdentification()
       if (!scannedAll) return waitForPlayable({ card: nextCardToVisit(mem, card) })
-      return moveOn()
+      return waitForTaskIdentification() || moveOn()
+    }
+
+    function waitForTaskIdentification() {
+      const unresolvedCard = Number(Object.keys(mem.unidentifiedCards)[0])
+      if (unresolvedCard && unresolvedCard !== card.active && validCard(card)) {
+        return throttledAction(ACTION.OPEN_TASK_POINT, mem, now, undefined, { card: unresolvedCard })
+      }
+      const startedAt = mem.unidentifiedCards[card.active] ?? mem.unidentifiedSince
+      if (startedAt === null) return null
+      const dueAt = startedAt + C.UNREADY_TIMEOUT_MS
+      return now >= dueAt ? stop(mem, STOP_REASON.TASK_IDENTIFICATION_TIMEOUT)
+        : wait(mem, pendingOf(PENDING.TASK_IDENTIFICATION, dueAt))
     }
 
     // 离开本节点：前向优先，到末尾回查前面的未完成节点，完整扫过的稳定节点不再选。
@@ -1016,7 +1036,7 @@
 
     // 这一次「播完固定等一段」到期之后要跳哪个节点？只用来给状态条拼短号（ADR 0010 Q9）
     function pendingJumpLabel() {
-      if (!tree || playable.length > 0 || !scannedAll) return null
+      if (!tree || playable.length > 0 || !scannedAll || Object.keys(mem.unidentifiedCards).length) return null
       if (!mayLeaveCurrentNode()) return null
       const target = nextUnfinishedNode(tree, mem)
       return target ? target.label : null
@@ -1261,13 +1281,12 @@
 
   // 「第一个未完成的可播单元」——定位动作与起播都以它为准
   function firstPlayableUnfinished() {
-    return scopedTaskPoints().filter(isPlayableUnfinished)[0] || null
+    return scopedTaskPoints().find(task => isPlayableUnfinished(task) &&
+      !task.el.classList.contains(ADAPTER_FACTS.jobFinishedClass) && !locallyCompletedTasks.has(task.id)) || null
   }
 
   // 一张卡片会把它的全部任务点一次渲染出来，页面上同时躺着好几个媒体元素。
-  // 打分顺序：有可用源 → 属于未完成的可播任务点 → 没播完 → 可见。
-  // 于是每个文档里那个空的 AI 试听 <audio> 排在最后（没有可用源的元素根本不会被当成媒体，
-  // 见 observeMedia）。
+  // 先锁定本卡片第一个可播任务，再在该任务的播放器之间选择可用媒体。
   // ⚠️ 副作用（2026-09-28 真机实测）：因为「没播完」也参与打分，一条媒体播完后只要本卡片还有
   // 别的未完成任务点，这里就会选中**下一个**媒体——决策核心里 `media.ended` 那一支
   // （播完固定等 ADVANCE_DELAY_MS）实际上只在**本卡片最后一个可播任务点**播完时才走到。
@@ -1415,10 +1434,8 @@
       return replacement || null
     }
     ownedMedia = null
-    const playable = scopedTaskPoints().filter(task =>
-      (task.kind === KIND.VIDEO || task.kind === KIND.AUDIO) &&
-      !task.el.classList.contains(ADAPTER_FACTS.jobFinishedClass) &&
-      !locallyCompletedTasks.has(task.id))
+    const target = firstPlayableUnfinished()
+    const unidentified = !target && candidates.length > 0 && hasUnidentifiedMediaTask()
     let best = null
     let bestScore = Infinity
     for (let i = 0; i < candidates.length; i++) {
@@ -1439,21 +1456,19 @@
         try { if (!el.paused && !el.ended) el.pause() } catch (e) {}
         continue
       }
-      const inUnfinished = !!container && playable.some(function (t) { return t.el === container })
-      const score = (hasUsableSource(el) ? 0 : 8)
-        + (inUnfinished ? 0 : 4)
-        + (el.ended ? 2 : 0)
+      if ((!recoveryMatch && (unidentified || (target && container !== target.el))) || !hasUsableSource(el)) continue
+      const score = (recoveryMatch ? 0 : 4) + (el.ended ? 2 : 0)
         + (el.tagName === 'AUDIO' || visible(el) ? 0 : 1) // <audio> 没有可见盒子
       if (score < bestScore) {
         best = el
         bestScore = score
       }
     }
-    if (best === endedOwner && playable.length > 0) best = null
-    if (!best && playable.length === 0 && endedOwner) best = endedOwner
+    if (best === endedOwner && target) best = null
+    if (!best && !target && endedOwner) best = endedOwner
     if (best === endedOwner && best?.ended) ownedMedia = best
     if (best && !best.ended && (best.currentTime > 0 || !best.paused ||
-        playable.some(function (task) { return task.el === containingTaskPoint(best) }))) {
+        (target && target.el === containingTaskPoint(best)))) {
       ownedMedia = best
       const container = containingTaskPoint(best)
       ownedTaskId = container ? jobIdOf(container) : null
@@ -2090,6 +2105,7 @@
     treeUnfinishedNotFound: '章节树说本节点还有未完成，脚本扫遍全部卡片却一个未完成任务点都没看到，' +
       '又等了 ' + secs(C.TREE_RECHECK_GRACE_MS) + ' 秒复查仍是如此 —— 判定不可信（多半是任务点的容器变了），已停下',
     mediaIncompleteConfirm: '平台弹出了「还有任务点未完成」，但脚本还没把本节点的可播任务点找完/播完 —— 判断不可信，脚本不替你确认',
+    taskIdentificationTimeout: '平台未提供剩余视频或音频的任务编号，已暂停章节推进，请检查该任务',
     taskConfirmationUnidentified: '视频已播完，但平台任务编号未识别；已停止自动推进，请检查当前任务',
     dialogWithoutUnfinished: '平台弹出「还有任务点未完成」，但脚本扫遍本节点却一个未完成任务点都没看到 —— 判定不可信，已停下',
     mediaLoadFailed: '视频/音频加载失败',
@@ -2121,8 +2137,8 @@
     [PENDING.TASK_CONFIRMATION]: function (s) {
       return '视频已播完，等待平台确认任务完成；' + s + ' 秒后按完整播放继续'
     },
-    [PENDING.TASK_IDENTIFICATION]: function () {
-      return '等待平台加载视频任务标识，保留当前章节'
+    [PENDING.TASK_IDENTIFICATION]: function (s) {
+      return '等待平台提供媒体任务编号，' + s + ' 秒后暂停章节推进'
     },
     [PENDING.CHAPTER_CONFIRMATION]: function () {
       return '当前章节仍有未确认的任务，正在重新检查，不提前跳章'

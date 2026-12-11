@@ -310,6 +310,7 @@ function environment(options = {}, globals = {}) {
     ...globals
   });
   vm.runInContext("window = globalThis; window.top = window; window.parent = window;", context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../../extension/question_text.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(FILE, "utf8"), context, { filename: "video_quiz.js" });
   return {
     document, quiz, media, location, context, adapter: context.__afkVideoQuizAdapter,
@@ -338,6 +339,28 @@ function held(env, expected = 1) {
   assert.ok(snapshot.questions.every(question => question === null));
   assert.equal(env.adapter.submissionButton(snapshot), null);
   return snapshot;
+}
+
+test("video quiz retains original text and rejects whitespace-only changes after review", () => {
+  const env = environment({ stem: 'Which matches "a  b"?' });
+  const first = env.adapter.snapshot();
+  assert.equal(first.questions[0].question.stem, 'Which matches "a  b"?');
+  env.quiz.title.innerText = 'Which matches "a b"?';
+  assert.notEqual(env.adapter.snapshot().revision, first.revision);
+  assert.equal(env.adapter.refreshSelection(first, ["videoquiz-option-0"]), null);
+  assert.equal(env.adapter.submissionButton(first), null);
+});
+
+for (const target of ["title", "option"]) {
+  for (const kind of ["cipher font", "private-use character"]) {
+    test(`video quiz holds a ${target} that uses a ${kind}`, () => {
+      const env = environment();
+      const node = target === "title" ? env.quiz.title : env.quiz.labels[0];
+      if (kind === "cipher font") node.style.fontFamily = "CxSecret-test";
+      else node.childNodes[0].nodeValue += String.fromCodePoint(0xf0123);
+      held(env);
+    });
+  }
 }
 
 test("real DOM: empty values and absent IDs preserve the complete judgment question", () => {

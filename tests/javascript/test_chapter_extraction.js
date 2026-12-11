@@ -87,6 +87,7 @@ function fixture(options = {}) {
   context.window = context;
   context.parent = context;
   context.top = context;
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../../extension/question_text.js"), "utf8"), context);
   vm.runInContext(instrumented, context, { filename: "content.js" });
   return { api: context.__chapterTest, document, location, context, form,
     container, title, declarations, labels, inputs, button };
@@ -385,6 +386,24 @@ test("a readable context edit invalidates the signature, revision, fill and subm
   assert.equal(f.api.submissionButton(next, original.approvals), null);
   assert.deepEqual(f.inputs.map(input => input.checked), [true, false, false]);
 });
+
+for (const field of ["stem", "option", "context"]) {
+  test(`a whitespace-only edit in the ${field} invalidates the original approval`, () => {
+    const originalText = '表达式 "a  b"';
+    const editedText = '表达式 "a b"';
+    const f = fixture(field === "stem" ? { heading: originalText } : {});
+    const edited = field === "stem" ? f.title : field === "option" ? f.labels[0] : addContext(f);
+    if (field === "option") edited.childNodes[0].nodeValue = originalText;
+    if (field === "context") edited.innerText = originalText;
+    const { extracted, snapshot, approvals } = answerable(f);
+    const question = extracted.question;
+    assert.equal(field === "option" ? question.options[0].text : question[field], originalText);
+    edited.childNodes[0].nodeValue = editedText;
+    assert.notEqual(f.api.snapshot().revision, snapshot.revision);
+    assert.equal(f.api.fill(snapshot, extracted, ["option-0"]), false);
+    assert.equal(f.api.submissionButton(snapshot, approvals), null);
+  });
+}
 
 test("an unsupported declaration invalidates previously inferred approval", () => {
   const f = fixture();

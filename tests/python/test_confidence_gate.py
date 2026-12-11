@@ -406,7 +406,9 @@ class SolutionSchemaTests(unittest.TestCase):
         self.assertEqual(set(schema["properties"]), set(solution()))
         properties = schema["properties"]
         self.assertEqual(properties["answer"]["minItems"], 0)
-        self.assertIs(properties["answer"]["uniqueItems"], True)
+        # Structured Outputs accepts this schema subset. Duplicate choice IDs
+        # are rejected by the local confidence gate before any approval.
+        self.assertNotIn("uniqueItems", properties["answer"])
         self.assertEqual(properties["confidence"]["type"], "number")
         self.assertEqual(properties["confidence"]["minimum"], 0)
         self.assertEqual(properties["confidence"]["maximum"], 1)

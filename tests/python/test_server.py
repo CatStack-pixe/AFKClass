@@ -49,8 +49,9 @@ class BridgeIntegrationTests(unittest.TestCase):
         self.state = Path(temporary.name)
         self.ready = False
         self.enterContext(patch.object(server, "STATE", self.state))
+        self.enterContext(patch.object(server, "SYSTEM_CODEX_CONFIG", self.state / "codex-system.toml"))
         self.enterContext(patch.object(server, "JOBS", {}))
-        self.enterContext(patch.object(server, "codex_ready", lambda: self.ready))
+        self.enterContext(patch.object(server, "codex_ready", lambda *, wait=True: self.ready))
         self.solve = self.enterContext(
             patch.object(
                 server,
@@ -123,8 +124,6 @@ class BridgeIntegrationTests(unittest.TestCase):
         self.assertEqual(approved["status"], "approve")
         self.assertEqual(approved["answer"], [data["options"][0]["id"]])
         self.assertEqual(approved["source"], source)
-        # JOBS is published before result.json; drain the isolated worker before
-        # forcing a disk-cache read so the test does not race that final write.
         server.WORKERS.submit(lambda: None).result(timeout=3)
         self.ready = False
         self.solve.reset_mock()
@@ -450,6 +449,85 @@ class BridgeIntegrationTests(unittest.TestCase):
         self.assertEqual(approved["answer"], ["original-A"])
         self.assertEqual(approved["source"], "ai")
         self.assert_independent_calls()
+
+    def test_job_file_write_failure_is_terminal_and_can_retry(self):
+        for filename in ("question.json", "result.json"):
+            with self.subTest(filename=filename):
+                data = {**question(filename), "context": filename}
+                self.ready = True
+                atomic = server.atomic_json
+
+                def fail_job_file(path, value):
+                    if path.name == filename:
+                        raise PermissionError("synthetic write failure")
+                    return atomic(path, value)
+
+                with patch.object(server, "atomic_json", side_effect=fail_job_file):
+                    job = self.submit(data)
+                    result = self.await_result(job["job_id"])
+                self.assertEqual(result["reason"], "job_storage_unavailable")
+                self.assertEqual(self.submit(data)["status"], "pending")
+                self.assertEqual(self.await_result(job["job_id"])["status"], "approve")
+                self.assert_independent_calls()
+                self.solve.reset_mock()
+
+    def test_corrupt_persisted_result_is_rebuilt_without_another_model_call(self):
+        data = question()
+        job = self.cached_approval(data, "ai")
+        self.use_disk_cache(job)
+        (self.state / "jobs" / job / "result.json").write_text("{", encoding="utf-8")
+        self.assertEqual(self.request("/jobs/" + job)["reason"], "job_result_invalid")
+        self.assertEqual(self.submit(data)["status"], "pending")
+        self.assertEqual(self.await_result(job)["source"], "script")
+        self.solve.assert_not_called()
+
+    def test_solve_returns_while_login_probe_waits_and_bounds_the_queue(self):
+        started, release = threading.Event(), threading.Event()
+
+        def login(*, wait=True):
+            if wait:
+                started.set()
+                release.wait(5)
+            return True
+
+        with patch.object(server, "codex_ready", side_effect=login):
+            try:
+                first = self.submit(question())
+                self.assertEqual(first["phase"], "queued")
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.request("/jobs/" + first["job_id"])["phase"], "running")
+                for item in range(1, server.MAX_PENDING_JOBS):
+                    self.assertEqual(self.submit(question(str(item)))["phase"], "queued")
+                self.assertEqual(self.submit(question("full"))["reason"], "solver_busy")
+            finally:
+                release.set()
+            server.WORKERS.submit(lambda: None).result(timeout=3)
+
+    def test_original_dom_format_never_reuses_a_previous_folded_cache_entry(self):
+        legacy = {**question(), "stem": 'Which is "a b"?'}
+        self.assertTrue(remember(self.state / "reviewed_answers", legacy, solution(legacy), solution(legacy)))
+        current = {**legacy, "text_format": "visible-dom-v1"}
+        decision = self.await_result(self.submit(current)["job_id"])
+        self.assertEqual(decision["reason"], "codex_login_required")
+        edited = {**current, "stem": 'Which is "a  b"?'}
+        self.assertNotEqual(server.question_job_id(current), server.question_job_id(edited))
+
+    def test_active_system_mcp_configuration_prevents_launching_the_solver(self):
+        server.SYSTEM_CODEX_CONFIG.write_text('[mcp_servers.fixture]\ncommand = "fixture"\n', encoding="utf-8")
+        with patch.object(server.subprocess, "Popen") as launch:
+            with self.assertRaises(server.SolverIsolationUnavailable):
+                server._run_codex(b"synthetic question", self.state)
+        launch.assert_not_called()
+
+    def test_solver_event_guard_distinguishes_cli_warnings_from_tool_execution(self):
+        server.check_solver_events(b'{"type":"item.completed","item":{"type":"error","severity":"warning"}}')
+        server.check_solver_events(b'{"type":"item.completed","item":{"type":"error",'
+                                   b'"message":"Code Mode is unavailable because code-mode host is disabled."}}')
+        for item_type in ("command_execution", "mcp_tool_call", "web_search", "error"):
+            with self.subTest(item_type=item_type):
+                stdout = json.dumps({"type": "item.completed", "item": {"type": item_type}}).encode()
+                with self.assertRaisesRegex(RuntimeError, "unexpected_tool_action"):
+                    server.check_solver_events(stdout)
 
     def test_persisted_ai_approval_answers_remapped_ids_with_ai_offline(self):
         self.ready = True
@@ -1060,6 +1138,13 @@ class BridgeIntegrationTests(unittest.TestCase):
             returncode = 0
             def __init__(inner, command, **kwargs):
                 inner.output = Path(command[command.index("--output-last-message") + 1])
+                self.assertEqual(inner.output.parent, kwargs["cwd"])
+                self.assertNotEqual(inner.output.parent, self.state)
+                self.assertIn("--ignore-user-config", command)
+                self.assertIn("mcp_servers={}", command)
+                self.assertIn('web_search="disabled"', command)
+                self.assertIn('approval_policy="never"', command)
+                self.assertNotIn("NODE_OPTIONS", kwargs["env"])
             def communicate(inner, prompt, timeout):
                 prompts.append(prompt.decode("utf-8"))
                 inner.output.write_text(json.dumps(solution(data)), encoding="utf-8")

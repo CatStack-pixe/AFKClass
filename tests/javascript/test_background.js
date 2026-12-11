@@ -128,6 +128,7 @@ function createHarness(t, options = {}) {
     storage: {
       local: {
         async get(key) {
+          if (key === "afk-video-quiz-enabled") return { [key]: options.videoQuizEnabled };
           expect(key === "afk-excluded-course-ids", "Unexpected storage read");
           options.onStorageRead?.();
           return { [key]: copy(options.excluded || []) };
@@ -663,7 +664,7 @@ test("solve accepts only the active page and sends the current answer scope", as
       assert.deepEqual(await h.solve(active), { status: "pending", job_id: JOB_ID });
       const body = h.bridgeRequests("/solve")[0].body;
       assert.equal(body.page, active);
-      assert.deepEqual(body.question, { ...question(), scope: ANSWER_SCOPE });
+      assert.deepEqual(body.question, { ...question(), scope: ANSWER_SCOPE, text_format: "visible-dom-v1" });
       assert.equal(Object.hasOwn(body.question, "page"), false);
     });
   }
@@ -673,7 +674,7 @@ test("poll requires an owned job and forwards only the stub result", async t => 
   const h = createHarness(t, {
     poll: async () => ({ status: "approve", answer: ["option-a"], source: "ai" })
   });
-  assert.deepEqual(await h.poll(), { status: "hold" });
+  assert.deepEqual(await h.poll(), { status: "hold", reason: "job_owner_lost", retryable: true });
   assert.equal(h.bridgeRequests(`/jobs/${JOB_ID}`).length, 0);
   await h.solve();
   assert.deepEqual(await h.poll(), { status: "approve", answer: ["option-a"], source: "ai" });
@@ -701,13 +702,37 @@ test("committed, history and fragment events clear old top and child jobs", asyn
         await h.solve();
         // Keep URLs unchanged so page/scope binding cannot mask missing invalidation.
         h.emit(event, target === "child" ? 2 : 0);
-        assert.deepEqual(await h.poll(), { status: "hold" });
+        assert.deepEqual(await h.poll(), { status: "hold", reason: "job_owner_lost", retryable: true });
         assert.equal(h.bridgeRequests(`/jobs/${JOB_ID}`).length, 0);
         assert.deepEqual(await h.solve(), { status: "pending", job_id: JOB_ID });
         assert.deepEqual(await h.poll(), { status: "pending" });
       });
     }
   }
+});
+
+test("clazzid and classid identify the same class and different classes remain isolated", async t => {
+  const h = createHarness(t);
+  h.setFrameUrl(0, ACTIVE_PAGE.replace("classid=202", "clazzid=202"));
+  await h.solve();
+  assert.equal(h.bridgeRequests("/solve").at(-1).body.question.scope, ANSWER_SCOPE);
+  h.setFrameUrl(0, ACTIVE_PAGE.replace("classid=202", "clazzid=203"));
+  assert.equal((await h.poll()).status, "hold");
+  await h.solve();
+  assert.equal(h.bridgeRequests("/solve").at(-1).body.question.scope,
+    ANSWER_SCOPE.replace("classid=202", "classid=203"));
+  h.setFrameUrl(0, ACTIVE_PAGE + "&clazzid=203");
+  assert.equal((await h.solve()).status, "hold");
+  assert.equal(h.bridgeRequests("/solve").length, 2);
+});
+
+test("the stored video quiz preference disables automation without the bridge", async t => {
+  const h = createHarness(t, { ...childFixture(), videoQuizEnabled: false,
+    questionPolicy: { videoQuiz: true, videoQuizRandomSingleChoice: true } });
+  assert.deepEqual(await h.send({ type: "videoQuizScope" }),
+    { status: "hold", reason: "question_type_paused" });
+  assert.equal((await h.solve()).status, "hold");
+  assert.equal(h.requests.length, 0);
 });
 
 test("unrelated frame and tab navigation preserves an ordinary frame's jobs", async t => {
@@ -741,7 +766,7 @@ test("asynchronous solve replies become hold after top or current-frame navigati
         h.emit(event, target === "child" ? 2 : 0);
         result.resolve({ status: "approve", job_id: JOB_ID, answer: ["option-a"], source: "ai" });
         assert.deepEqual(await pending, { status: "hold" });
-        assert.deepEqual(await h.poll(), { status: "hold" });
+        assert.deepEqual(await h.poll(), { status: "hold", reason: "job_owner_lost", retryable: true });
         assert.equal(h.bridgeRequests(`/jobs/${JOB_ID}`).length, 0);
       });
     }
