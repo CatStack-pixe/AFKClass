@@ -524,6 +524,20 @@ class Handler(BaseHTTPRequestHandler):
         provided = self.headers.get("X-Course-Bridge", "")
         return secrets.compare_digest(provided, TOKEN)
 
+    def read_json(self, limit):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.connection.settimeout(5)
+        if not 0 < length <= limit:
+            # Drain a bounded near-limit upload so closing the socket does not
+            # reset the connection before a Windows client receives the error.
+            if limit < length <= limit + 65536:
+                self.rfile.read(length)
+            raise ValueError("request size invalid")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError("incomplete request body")
+        return json.loads(body)
+
     def do_GET(self):
         if not self.permitted():
             return self.reply(403, {"status": "denied"})
@@ -572,20 +586,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"status": "denied"})
         if self.path == "/lectures":
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 4_000_000:
-                    raise ValueError("lecture request size invalid")
-                result = LECTURES.start(json.loads(self.rfile.read(length)))
-            except (ValueError, TypeError, KeyError):
+                data = self.read_json(4_000_000)
+            except (OSError, ValueError, TypeError):
                 return self.reply(400, {"status": "hold", "reason": "invalid_lecture_request"})
+            result = LECTURES.start(data)
             return self.reply(202 if result.get("status") == "pending" else 200, result)
         if self.path != "/solve":
             return self.reply(404, {"status": "missing"})
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 200000:
-                raise ValueError("request size invalid")
-            data = json.loads(self.rfile.read(length))
+            data = self.read_json(200000)
             if not isinstance(data, dict) or not isinstance(data.get("page"), str):
                 raise ValueError("page missing")
             page = urlsplit(data.get("page", ""))
@@ -596,7 +605,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("page origin invalid")
             question = canonical_question(data["question"])
             job_id = question_job_id(question)
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError, KeyError, TypeError):
             return self.reply(400, {"status": "hold", "reason": "invalid_request", "answer": []})
         with LOCK:
             result = JOBS.get(job_id) or load_job_result(job_id)
