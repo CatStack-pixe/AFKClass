@@ -15,6 +15,12 @@
 
 扩展无需前端构建或 npm 依赖。基础播放功能可以独立运行；AI 与 OCR 功能需要额外启动 [本地桥接服务](docs/bridge.md)。
 
+### 直接下载
+
+从 [Releases](https://github.com/qq3133333/AFKClass/releases/latest) 下载最新版 `AFKClass-<版本>.zip`，解压后按下方第 2 步加载解压出的目录。
+
+### 从源码安装
+
 ## 当前行为
 
 - 按页面任务顺序处理视频和音频，并持续重试普通暂停、卡顿和慢加载。
