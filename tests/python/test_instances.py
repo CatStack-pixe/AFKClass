@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[2] / 'scripts' / 'instances.py'
 SPEC = importlib.util.spec_from_file_location('afk_instances', SOURCE)
@@ -57,6 +57,8 @@ class InstanceTests(unittest.TestCase):
         (extension / 'bridge-config.json').write_text('secret', encoding='utf-8')
         for key, value in (('BASE', root / '.instances'), ('EXTENSION', extension),
                            ('port_is_free', lambda port: True),
+                           ('_profile_owner', lambda profile: None),
+                           ('_open_job', lambda name: contextlib.nullcontext(None)),
                            ('_launched_identity', lambda process, profile: CREATED)):
             patcher = patch.object(instances, key, value)
             patcher.start()
@@ -139,7 +141,8 @@ class InstanceTests(unittest.TestCase):
                 patch.object(instances, 'launch_edge', side_effect=[RuntimeError('no edge'), launched(7)]), \
                 patch.object(instances, 'apply_window_fix') as fix:
             self.assertEqual(instances.cmd_start(args('a', 'b')), 1)
-        self.assertIsNone(instances.load_record('a'))
+        self.assertIsNone(instances.load_record('a')['pid'])
+        self.assertEqual(instances.load_record('a')['lifecycle'], 'starting')
         self.assertEqual(instances.load_record('b')['pid'], 7)
         fix.assert_called_once()
         log = (instances.instance_dir('a') / 'logs' / 'instances.log').read_text(encoding='utf-8')
@@ -161,7 +164,8 @@ class InstanceTests(unittest.TestCase):
         with patch.object(instances, 'pid_is_edge', return_value=True), \
                 patch.object(instances, 'stop_edge', return_value=True) as stop:
             self.assertEqual(instances.cmd_stop(args('a')), 0)
-        stop.assert_called_once_with(99, instances.instance_paths('a')['profile'], None)
+        stop.assert_called_once_with(99, instances.instance_paths('a')['profile'], None,
+                                     survivors=[], save_survivors=ANY)
         self.assertIsNone(instances.load_record('a')['pid'])
         self.assertEqual(instances.cmd_stop(args('ghost')), 1)
         with patch.object(instances, 'pid_is_edge', return_value=True), \
@@ -182,15 +186,15 @@ class InstanceTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'nt', 'window fix is Windows only')
     def test_window_fix_never_raises_and_logs_failures(self):
-        paths = instances.instance_paths('a')
         with patch.object(instances.subprocess, 'run', side_effect=OSError('boom')):
-            self.assertFalse(instances.apply_window_fix('a', paths))
+            self.assertFalse(instances.apply_window_fix('a', 4242, CREATED))
         failed = subprocess.CompletedProcess([], 3, stdout='', stderr='')
         with patch.object(instances.subprocess, 'run', return_value=failed):
-            self.assertFalse(instances.apply_window_fix('a', paths))
+            self.assertFalse(instances.apply_window_fix('a', 4242, CREATED))
         done = subprocess.CompletedProcess([], 0, stdout='[edge-window] Done', stderr='')
-        with patch.object(instances.subprocess, 'run', return_value=done):
-            self.assertTrue(instances.apply_window_fix('a', paths))
+        with patch.object(instances.subprocess, 'run', return_value=done) as run:
+            self.assertTrue(instances.apply_window_fix('a', 4242, CREATED))
+        self.assertEqual(run.call_args.args[0][-4:], ['-EdgeProcessId', '4242', '-CreationTime', str(CREATED)])
         log = (instances.instance_dir('a') / 'logs' / 'instances.log').read_text(encoding='utf-8')
         self.assertIn('window fix could not run: boom', log)
         self.assertIn('window fix failed', log)
@@ -243,9 +247,16 @@ class InstanceTests(unittest.TestCase):
 
     def test_start_save_failure_rolls_back_only_the_new_process(self):
         process = launched(99)
+        save_record = instances.save_record
+
+        def fail_after_launch(name, record):
+            if record['lifecycle'] == 'running':
+                raise PermissionError('write failed')
+            save_record(name, record)
+
         with patch.object(instances, 'pid_is_edge', return_value=False), \
                 patch.object(instances, 'launch_edge', return_value=process), \
-                patch.object(instances, 'save_record', side_effect=PermissionError('write failed')), \
+                patch.object(instances, 'save_record', side_effect=fail_after_launch), \
                 patch.object(instances, 'stop_edge', return_value=True) as stop, \
                 patch.object(instances, 'apply_window_fix') as fix:
             self.assertEqual(instances.cmd_start(args('a')), 1)
@@ -263,7 +274,8 @@ class InstanceTests(unittest.TestCase):
                 patch.object(instances, 'save_record') as save, \
                 patch.object(instances, 'stop_edge') as stop:
             self.assertEqual(instances.cmd_start(args('a')), 1)
-        save.assert_not_called()
+        save.assert_called_once_with('a', ANY)
+        self.assertEqual(save.call_args.args[1]['lifecycle'], 'starting')
         stop.assert_not_called()
         process.kill.assert_called_once_with()
         process.wait.assert_called_once_with(timeout=10)
@@ -283,6 +295,31 @@ class InstanceTests(unittest.TestCase):
                 patch.object(instances, 'save_record', side_effect=PermissionError('write failed')):
             self.assertEqual(instances.cmd_stop(args('a')), 1)
         self.assertEqual(instances.load_record('a'), record)
+
+    def test_start_writes_recoverable_state_before_creating_edge(self):
+        def interrupt_after_spawn(name, paths, url, *, job_name):
+            record = instances.load_record(name)
+            self.assertEqual(record['lifecycle'], 'starting')
+            self.assertEqual(record['job_name'], job_name)
+            self.assertIsNone(record['pid'])
+            raise SystemExit(47)
+
+        with patch.object(instances, 'launch_edge', side_effect=interrupt_after_spawn), \
+                self.assertRaises(SystemExit):
+            instances.cmd_start(args('a', window_fix=False))
+        marker = instances.instance_paths('a')['extension'] / 'keep.js'
+        marker.touch()
+        with patch.object(instances, '_profile_owner', return_value=(99, CREATED)), \
+                patch.object(instances, '_open_job', return_value=contextlib.nullcontext(1)), \
+                patch.object(instances, '_job_active', return_value=True), \
+                patch.object(instances, '_stop_job', return_value=True) as stop:
+            self.assertEqual(instances.cmd_status(args('a')), 0)
+            self.assertEqual(instances.cmd_start(args('a', window_fix=False)), 0)
+            self.assertTrue(marker.is_file())
+            self.assertEqual(instances.load_record('a')['pid'], 99)
+            self.assertEqual(instances.cmd_stop(args('a')), 0)
+            stop.assert_called_once_with(1)
+        self.assertIsNone(instances.load_record('a')['pid'])
 
     def test_failed_descendant_stop_preserves_root_and_record_for_retry(self):
         for failure in (False, instances.ProcessQueryError('termination failed')):
@@ -455,6 +492,24 @@ class ProcessIdentityTests(unittest.TestCase):
                 self.assertRaises(instances.ProcessQueryError):
             instances.stop_edge(4242, self.profile, CREATED)
         process.terminate.assert_not_called()
+
+    def test_tree_checked_again_handles_a_child_appearing_during_stop(self):
+        root = owner(10, profile=self.profile)
+        earlier = owner(20, CREATED + 1, parent=10)
+        late = owner(30, CREATED + 2, parent=20)
+
+        @contextlib.contextmanager
+        def open_process(pid, **options):
+            yield {10: root, 20: earlier, 30: late}[pid]
+
+        with patch.object(instances, '_open_process', side_effect=open_process), \
+                patch.object(instances, '_process_tree', side_effect=[
+                    [(20, 10)], [(30, 20)], [], []
+                ]):
+            self.assertTrue(instances.stop_edge(10, self.profile, CREATED))
+        earlier.terminate.assert_called_once_with()
+        late.terminate.assert_called_once_with()
+        root.terminate.assert_called_once_with()
 
     def test_new_identity_uses_retained_popen_liveness(self):
         process = owner(profile=self.profile)

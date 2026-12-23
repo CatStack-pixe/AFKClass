@@ -39,6 +39,8 @@ def _question_identity(question):
     data["options"] = [option["text"] for option in question["options"]]
     # Unknown course scope must not permit cross-question reuse.
     data["scope"] = question.get("scope") or ("question:" + question["id"])
+    if "text_format" in question:
+        data["text_format"] = question["text_format"]
     if "lecture" in question:
         # Every source, transcript revision and coverage change needs a new
         # review. Store only the evidence identity, not a duplicate transcript.

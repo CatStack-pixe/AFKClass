@@ -79,6 +79,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from storage import atomic_bytes as _atomic_bytes, atomic_json as _atomic_json, prune_archives
 
 MAX_VIDEO_BYTES = 2 * 1024**3
 MAX_SUBTITLE_BYTES = 1024**2
@@ -94,6 +95,12 @@ MAX_MODEL_BYTES = 4 * 1024**2
 SOCKET_TIMEOUT = 30
 DOWNLOAD_SECONDS = 30 * 60
 EXTRACTION_SECONDS = 6 * 60 * 60
+RETRYABLE_HOLDS = {"download_timeout", "download_unavailable", "storage_failed"}
+MAX_QUEUED_LECTURES = 6
+MAX_RECENT_LECTURES = 128
+MAX_LECTURE_ARCHIVES = 64
+MAX_LECTURE_ARCHIVE_BYTES = 8 * 1024**3
+LECTURE_ARCHIVE_AGE = 14 * 24 * 3600
 MAX_REDIRECTS = 5
 LOW_CONFIDENCE = 0.5
 FORMAT_VERSION = "lecture-context-v3-origin-rapidocr-3.10.0"
@@ -120,19 +127,6 @@ class _Hold(Exception):
 
 class _Pause(Exception):
     """Cooperative yield during a partial download, never a terminal hold."""
-
-
-def _atomic_json(path, value):
-    _atomic_bytes(path, _json_bytes(value))
-
-
-def _atomic_bytes(path, value):
-    pending = path.with_suffix(".next")
-    with pending.open("wb") as stream:
-        stream.write(value)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(pending, path)
 
 
 def _digest(value):
@@ -339,7 +333,7 @@ def _download(source, destination, limit, progress=None):
                 read = getattr(response, "read1", response.read)
                 while True:
                     if time.monotonic() > deadline:
-                        raise _Hold("download_timeout")
+                        raise _Hold("download_budget_exceeded")
                     block = read(min(1024 * 1024, limit - received + 1))
                     if not block:
                         break
@@ -360,13 +354,17 @@ def _download(source, destination, limit, progress=None):
         raise _Hold("download_tls_failed") from None
     except urllib.error.HTTPError as exc:
         exc.close()
+        if exc.code in (408, 429, 500, 502, 503, 504):
+            raise _Hold("download_unavailable") from None
         raise _Hold("redirect_limit" if 300 <= exc.code < 400 else "download_failed") from None
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
             raise _Hold("download_timeout") from None
         if isinstance(exc.reason, ssl.SSLError):
             raise _Hold("download_tls_failed") from None
-        raise _Hold("download_failed") from None
+        raise _Hold("download_unavailable") from None
+    except (ConnectionError, http.client.RemoteDisconnected):
+        raise _Hold("download_unavailable") from None
     except (OSError, ValueError, http.client.HTTPException):
         raise _Hold("download_failed") from None
 
@@ -817,19 +815,22 @@ class LectureStore:
         except _Hold as exc:
             return self._state("0" * 64, "hold", reason=exc.code)
         with self._lock:
-            if lecture_id in self._states:
-                job = self._jobs.get(lecture_id)
-                if job and purpose == "question":
+            job = self._jobs.get(lecture_id)
+            if job is not None:
+                if purpose == "question":
                     job["purpose"] = "question"
                 return copy.deepcopy(self._states[lecture_id])
-            cached = self._load(lecture_id)
-            if cached and cached["status"] in ("ready", "hold"):
-                self._states[lecture_id] = cached
+            cached = self._states.get(lecture_id) or self._load(lecture_id)
+            if cached and (cached["status"] == "ready" or (
+                    cached["status"] == "hold" and cached.get("reason") not in RETRYABLE_HOLDS)):
+                self._remember(lecture_id, cached)
                 return copy.deepcopy(cached)
             if self._closed:
                 return self._state(lecture_id, "hold", reason="store_closed")
+            if len(self._jobs) >= MAX_QUEUED_LECTURES:
+                return self._state(lecture_id, "hold", reason="lecture_busy")
             state = self._state(lecture_id, "pending")
-            self._states[lecture_id] = state
+            self._remember(lecture_id, state)
             job = {
                 "id": lecture_id, "data": normalized, "purpose": purpose,
                 "sequence": self._sequence, "phase": "queued",
@@ -885,10 +886,33 @@ class LectureStore:
             except StopIteration:
                 with self._lock:
                     self._jobs.pop(job["id"], None)
+                self._prune()
             except Exception:
                 self._invalidate(job["id"], "storage_failed")
                 with self._lock:
                     self._jobs.pop(job["id"], None)
+
+    def _remember(self, lecture_id, state):
+        self._states.pop(lecture_id, None)
+        self._states[lecture_id] = state
+        if len(self._states) > MAX_RECENT_LECTURES:
+            for oldest in self._states:
+                if oldest not in self._jobs and oldest != lecture_id:
+                    del self._states[oldest]
+                    break
+
+    def _prune(self):
+        with self._lock:
+            try:
+                removed = prune_archives(
+                    self.root, protected=self._jobs, max_age=LECTURE_ARCHIVE_AGE,
+                    max_count=MAX_LECTURE_ARCHIVES, max_bytes=MAX_LECTURE_ARCHIVE_BYTES,
+                )
+            except OSError:
+                # Keep verified evidence available when cleanup cannot complete.
+                return
+            for lecture_id in removed:
+                self._states.pop(lecture_id, None)
 
     def _should_yield(self, job):
         with self._lock:
@@ -986,7 +1010,7 @@ class LectureStore:
     def _invalidate(self, lecture_id, reason):
         state = self._state(lecture_id, "hold", reason=reason)
         with self._lock:
-            self._states[lecture_id] = state
+            self._remember(lecture_id, state)
         return dict(state)
 
     def _progress(self, lecture_id, value):
@@ -1358,13 +1382,13 @@ class LectureStore:
         while True:
             already = job["download_seconds"].get(key, 0.0)
             if already > DOWNLOAD_SECONDS:
-                raise _Hold("download_timeout")
+                raise _Hold("download_budget_exceeded")
             job["download_key"], job["download_started"] = key, time.monotonic()
             paused = False
 
             def progress(received, total):
                 if already + time.monotonic() - job["download_started"] > DOWNLOAD_SECONDS:
-                    raise _Hold("download_timeout")
+                    raise _Hold("download_budget_exceeded")
                 if key == "source.mp4":
                     self._progress(job["id"], 5 + 30 * received / total if total else 5)
                 if self._should_yield(job):
@@ -1379,7 +1403,7 @@ class LectureStore:
                 job["download_seconds"][key] = already + time.monotonic() - job["download_started"]
                 job["download_started"], job["download_key"] = None, None
             if job["download_seconds"][key] > DOWNLOAD_SECONDS:
-                raise _Hold("download_timeout")
+                raise _Hold("download_budget_exceeded")
             if not paused:
                 return
             self._checkpoint(job)
@@ -1526,7 +1550,7 @@ class LectureStore:
                 return
             # Failed extraction can leave an uncommitted in-memory cursor.
             # Keep the last durable boundary if failure reporting is interrupted.
-            if reason is None:
+            if reason is None or reason in RETRYABLE_HOLDS:
                 self._checkpoint(job)
             with self._lock:
                 progress = self._states[lecture_id]["progress"] if reason else 100
@@ -1558,7 +1582,7 @@ class LectureStore:
                     pass
             state = self._state(lecture_id, "hold", reason="storage_failed")
         with self._lock:
-            self._states[lecture_id] = state
+            self._remember(lecture_id, state)
 
     @staticmethod
     def _save_text(folder, cues, samples, coverage):

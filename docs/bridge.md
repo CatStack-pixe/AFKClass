@@ -4,12 +4,12 @@
 
 ## 运行环境
 
-现有模型执行器面向 Windows，使用当前 Windows 用户安装并登录的 Codex CLI。服务从 `%APPDATA%/npm/codex.cmd` 调用 CLI；模型与推理档沿用现有源码中的固定配置。该模型是否可用取决于当前账号或模型服务配置。
+模型执行器面向 Windows，使用通过 npm 安装的 Codex CLI 和当前 Windows 用户的登录凭据。CLI 需要支持 `codex exec --ignore-user-config`。求解在独立临时目录启动，跳过用户配置，以只读模式运行，并关闭 MCP、应用、插件、钩子和网页搜索。启用了 MCP 服务器的系统配置会使模型求解进入保留状态。固定模型为 `gpt-6.1-sol`，推理档为 `xhigh`，模型可用性取决于当前账号。 [Codex CLI 参数](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
-Python 服务本体使用标准库。视频解码与 OCR 需要额外安装：
+桥接和测试使用 Python 3.12。Windows x64 上请用 Python 3.12 安装视频解码和 OCR 依赖，当前固定的 ONNX Runtime 版本没有 Python 3.14 的 Windows x64 安装包。 [ONNX Runtime 1.20.1 发行文件](https://pypi.org/project/onnxruntime/1.20.1/#files)
 
 ```console
-python -m pip install -r requirements-ocr.txt
+py -3.12 -m pip install -r requirements-ocr.txt
 ```
 
 OCR 依赖仅在提取时导入。未安装这些依赖时，基础播放仍可独立使用。
@@ -31,7 +31,18 @@ python bridge/server.py
 
 ## 数据和处理状态
 
-服务运行数据保存在 `bridge/state/`。提取证据绑定当前课程、章节、视频与字幕版本；缓存命中还会校验文字与选项。模型求解和独立复核分别执行，结果经过现有校验门控后才应用到原页面。
+求解和独立复核各向 Codex 模型发送题干、选项、页面提供的材料，以及与题目绑定的视频 OCR 和字幕文字。浏览器端的班级信息用于隔离答案与讲义。双审的 `0.99` 是模型分别报告的阈值，项目尚无实测准确率。
+
+本机的 `bridge/state/` 保存以下数据。
+
+| 路径 | 内容与保留 |
+| --- | --- |
+| `jobs/` | 题目原文、命中结果、双审输出与任务状态。完成新任务时按 14 天和 1,024 个归档清理。 |
+| `lectures/` | 下载的视频、字幕、识别文字、证据哈希和断点。完成新提取时清理旧归档，目标上限 14 天、64 个目录、8 GiB，运行中的提取保留。 |
+| `reviewed_answers/` | 已复核答案和冲突记录保留。能证明原文身份的新记录独立于旧版折叠过空白的记录。 |
+| `assistant.log` | 桥接启动和固定的失败类别。每份最多约 2 MiB，额外保留两份。 |
+
+求解最多接受三个同时在途的任务，单工作线程依次处理，前端分别等待排队与求解。暂时无法访问任务文件或复核缓存时，页面会在原题未变且未手动接管的前提下稍后重试。下载超时后，下一次发起同一项提取会继续验证已保存的断点。
 
 OCR 按视频时间每秒采样并保留末帧。覆盖报告描述采样范围，不代表逐帧识别或全部文字均准确。证据缺失、输入变化或提交结果不明确时，状态会保留以便检查。
 

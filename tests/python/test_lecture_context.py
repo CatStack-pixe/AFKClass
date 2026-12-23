@@ -132,6 +132,31 @@ class StoreCase(unittest.TestCase):
 
 
 class ContractTests(StoreCase):
+    def test_archive_limit_preserves_active_evidence_and_unmanaged_folders(self):
+        store = self.store()
+        pinned = "a" * 64
+        expired = "b" * 64
+        for name in (pinned, expired, "keep"):
+            path = store.root / name
+            path.mkdir()
+            (path / "source.mp4").write_bytes(b"fixture")
+        with mock.patch.object(lc, "MAX_LECTURE_ARCHIVE_BYTES", 7), \
+                mock.patch.dict(store._jobs, {pinned: {}}):
+            store._prune()
+        self.assertEqual({path.name for path in store.root.iterdir()}, {pinned, "keep"})
+
+    def test_download_timeout_resumes_checkpoint_after_restart(self):
+        directory = self.base / "retry"
+        with self.store(directory) as first:
+            with mock.patch.object(lc, "_download", side_effect=lc._Hold("download_timeout")):
+                lecture_id = first.start(request())["lecture_id"]
+                self.assertEqual(self.wait(first, lecture_id)["reason"], "download_timeout")
+        second = self.store(directory)
+        self.assertEqual(second.status(lecture_id)["reason"], "download_timeout")
+        _, ready = self.run_fake(store=second)
+        self.assertEqual(ready["lecture_id"], lecture_id)
+        self.assertEqual(ready["status"], "ready")
+
     def test_legacy_material_without_checkpoint_is_preserved_before_any_new_work(self):
         for files in (
             {"text.txt": b"old recognized words", "timeline.json": b"[{\"old\":true}]"},
@@ -1889,7 +1914,7 @@ class NetworkTests(StoreCase):
         with mock.patch.object(lc, "DOWNLOAD_SECONDS", -1):
             with self.assertRaises(lc._Hold) as caught:
                 self.download_chain([(200, {}, b"full")])
-        self.assertEqual(caught.exception.code, "download_timeout")
+        self.assertEqual(caught.exception.code, "download_budget_exceeded")
         real_build = urllib.request.build_opener
         captured = []
 

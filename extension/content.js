@@ -11,8 +11,20 @@
   const EXAM = /exam|kaoshi|考试/i;
   const CHAPTER = /章节作业|章节练习|本章作业|章节测试|章末习题|章末测试|单元测试/;
   const SOLVE_TIMEOUT_MS = 650000;
+  const SOLVE_QUEUE_TIMEOUT_MS = 2 * SOLVE_TIMEOUT_MS;
+  const RETRY_DELAY_MS = 15000;
+  const VIDEO_QUIZ_ENABLED = "afk-video-quiz-enabled";
+  const JOB_RETRY_REASONS = new Set([
+    "job_storage_unavailable", "script_cache_unavailable", "codex_login_required", "cached_question_invalid",
+    "job_result_invalid", "script_record_invalidated", "solver_busy", "solver_timeout",
+    "job_transport_unavailable", "job_owner_lost"
+  ]);
+  const LECTURE_RETRY_REASONS = new Set([
+    "lecture_transport_unavailable", "lecture_owner_lost", "download_timeout", "download_unavailable",
+    "lecture_busy", "storage_failed"
+  ]);
   const SUBMISSION_TIMEOUT_MS = 30000;
-  const PENDING_STATES = new Set(["连接中", "处理中"]);
+  const PENDING_STATES = new Set(["连接中", "处理中", "求解排队中"]);
   const SUBMISSION_RESULT = ".testTit_status,.mark,.submission-result,#submission-result,[data-submission-result]";
   const EXPLICIT_SUBMISSION_SUCCESS = /提交成功|成功提交|已提交|提交完成|作业已完成|submission successful|successfully submitted|submitted successfully/i;
   const SUBMISSION_SUCCESS = /提交成功|成功提交|已提交|提交完成|作业已完成|submission successful|successfully submitted|submitted successfully|^(?:已完成|已交|待批阅|等待批阅|已批阅|submitted[.!]?|completed[.!]?)$/i;
@@ -26,14 +38,16 @@
   const LEADING_DECLARATION = /^(?:\d+\s*[.、]\s*)?(?:[（(【\[]\s*[^\s（）()【】\[\]，,:：]+题(?:型)?\s*(?:[，,:：][^）)】\]]*)?[）)】\]]|[^\s（）()【】\[\]，,:：]+题(?:型)?\s*[:：])/;
   const IMAGE = "img,picture,svg,canvas,video,object,embed,iframe";
   const HIDDEN_METADATA = new Set([
-    "courseid", "classid", "knowledgeid", "chapterid", "workid", "workanswerid",
+    "courseid", "classid", "clazzid", "knowledgeid", "chapterid", "workid", "workanswerid",
     "jobid", "cpi", "ut", "uid", "puid", "version", "enc", "csrf", "csrf_token"
   ]);
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let scope, busy = false, queued, completedRevision = "", reviewedRevision = "", stopped = false;
   let summary = { state: "等待章节作业", approved: 0, scriptApproved: 0, aiApproved: 0,
     randomSelected: 0, hold: 0, total: 0, submissionDeadline: 0 };
-  let panelText, bridgeState = "连接中", lastHealthCheck = 0, pendingReleaseTimer;
+  let panelText, quizToggle, bridgeState = "连接中", lastHealthCheck = 0, pendingReleaseTimer;
+  let lifecycle = 0, timer, activeReview, retryAfter;
+  let quizPreferenceReady = true, quizPreference = true;
   let retryInputCleanup;
   let randomInputCleanup;
   let selectingVideoChoice = false;
@@ -50,7 +64,8 @@
     for (let node = element; node instanceof Element; node = node.parentElement) {
       const style = getComputedStyle(node);
       if (node.hidden || style.display === "none" || style.visibility !== "visible" ||
-          style.opacity === "0" || node.getAttribute("aria-hidden") === "true") return false;
+          style.contentVisibility === "hidden" || style.opacity === "0" ||
+          node.getAttribute("aria-hidden") === "true") return false;
     }
     return true;
   }
@@ -116,24 +131,8 @@
         visible(node) && getComputedStyle(node).backgroundImage !== "none");
   }
 
-  // Cipher fonts can remap ordinary Unicode as well as private-use glyphs.
-  const PRIVATE_USE = /[\u{E000}-\u{F8FF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
-
-  function obfuscatedText(value) {
-    return typeof value === "string" && PRIVATE_USE.test(value);
-  }
-
-  function textEvidence(element) {
-    return [element, ...element.querySelectorAll("*")].flatMap(node => {
-      const value = [...node.childNodes].filter(child => child.nodeType === 3)
-        .map(child => child.nodeValue || "").join("").replace(/\s+/g, " ").trim();
-      if (!value || !visible(node) || !text(node)) return [];
-      return [{ text: value, font: getComputedStyle(node).fontFamily || "" }];
-    });
-  }
-
-  function obfuscatedFont(element) {
-    return textEvidence(element).some(run => run.font.toLowerCase().includes("cxsecret"));
+  function questionText(element) {
+    return globalThis.__afkQuestionText.capture(element, visible);
   }
 
   function lectureContext(root) {
@@ -187,30 +186,30 @@
     }
     if (labels.length !== 1 || labels[0].querySelectorAll('input[type="radio"],input[type="checkbox"]').length > 1 ||
         truncated(labels[0])) return null;
-    const optionText = text(labels[0]);
-    if (!optionText || /^[A-Z][.、:：)）]?$/.test(optionText)) return null;
-    if (obfuscatedText(optionText) || obfuscatedFont(labels[0])) return null;
-    return { id, text: optionText, input, identity: inputIdentity(input) };
+    const option = questionText(labels[0]);
+    if (option.obfuscated || !option.text.trim() || /^[A-Z][.、:：)）]?$/.test(option.text.trim())) return null;
+    return { id, text: option.text, input, identity: inputIdentity(input) };
   }
 
   function extract(container, root) {
     if (!visible(container) || container.querySelector(QUESTION) || imageQuestion(container)) return null;
     const titles = [...container.querySelectorAll(TITLE)].filter(visible);
     if (titles.length !== 1 || truncated(titles[0])) return null;
-    const heading = text(titles[0]);
+    const title = questionText(titles[0]);
+    if (title.obfuscated) return null;
+    const heading = title.text;
     const typeNodes = [...container.querySelectorAll(".questionType,.question-type,.type_tit,.mark_type")];
-    const titleType = heading.match(LEADING_TYPE);
+    const titleType = heading.trimStart().match(LEADING_TYPE);
     const declarations = typeNodes.map(text).filter(Boolean).map(value => value.match(EXACT_TYPE));
-    if (declarations.some(match => !match) || (!titleType && LEADING_DECLARATION.test(heading))) return null;
+    if (declarations.some(match => !match) || (!titleType && LEADING_DECLARATION.test(heading.trimStart()))) return null;
     const labels = [titleType?.[1] || titleType?.[2],
       ...declarations.map(match => match[1])].filter(Boolean);
     const types = new Set(labels.map(label => TYPE_NAMES[label]));
     if (types.size > 1) return null;
     const declared = [...types][0];
-    const stem = (titleType ? heading.slice(titleType[0].length) : heading)
-      .replace(/^\s*\d+\s*[.、]\s*/, "").trim();
-    if (stem.length < 2 || !/[\p{L}\p{N}]/u.test(stem) ||
-        obfuscatedText(stem) || obfuscatedFont(titles[0])) return null;
+    const stem = titleType ? heading.trimStart().slice(titleType[0].length) :
+      heading.replace(/^\s*\d+\s*(?:、|\.(?!\d))/, "");
+    if (stem.trim().length < 2 || !/[\p{L}\p{N}]/u.test(stem)) return null;
     const inputs = [...container.querySelectorAll('input[type="radio"],input[type="checkbox"]')];
     if (inputs.length < 2 || inputs.length > 20) return null;
     const radios = inputs.filter(input => input.type === "radio").length;
@@ -230,7 +229,7 @@
         new Set(mappings.map(mapping => mapping.identity.value)).size !== mappings.length ||
         new Set(mappings.map(mapping => mapping.text)).size !== mappings.length) return null;
     if (type === "true_false") {
-      const choices = mappings.map(mapping => mapping.text.replace(/^[A-Z][.、:：)）]?\s*/, "").trim());
+      const choices = mappings.map(mapping => mapping.text.trim().replace(/^[A-Z][.、:：)）]?\s*/, ""));
       if (choices.length !== 2 || choices.filter(choice => /^(?:正确|对|是|√)$/.test(choice)).length !== 1 ||
           choices.filter(choice => /^(?:错误|错|否|×)$/.test(choice)).length !== 1) {
         // A declaration is authoritative; an inference may still be a plain
@@ -244,9 +243,9 @@
     const id = container.getAttribute("data-questionid") || container.getAttribute("data-question-id") ||
       container.id || inputs[0].name;
     if (!id.trim()) return null;
-    const contextNodes = lectureContext(root);
-    const context = contextNodes.map(text).join("\n");
-    if (obfuscatedText(context) || contextNodes.some(obfuscatedFont)) return null;
+    const evidence = lectureContext(root).map(questionText);
+    const context = evidence.map(item => item.text).join("\n");
+    if (evidence.some(item => item.obfuscated)) return null;
     if (stem.length > 20000 || context.length > 50000) return null;
     const question = {
       id, type, stem, options: mappings.map(({ id: optionId, text: optionText }) =>
@@ -287,27 +286,26 @@
     const revision = JSON.stringify({
       page: location.href,
       questions: questions.map((item, index) => item?.signature || JSON.stringify({
-        id: containers[index].id, text: text(containers[index]),
-        evidence: textEvidence(containers[index]),
+        id: containers[index].id, evidence: questionText(containers[index]),
         inputs: [...containers[index].querySelectorAll("input")].map(inputIdentity)
       })),
-      context: lectureContext(root).map(node => ({ text: text(node), evidence: textEvidence(node) })),
+      context: lectureContext(root).map(questionText),
       fields: [...root.querySelectorAll("input,textarea,select,[contenteditable='true']")]
         .map(node => node instanceof HTMLInputElement ? inputIdentity(node) :
           { tag: node.tagName, id: node.id, name: node.getAttribute("name") }),
       forms: [...new Set(containers.map(container => container.closest("form")).filter(Boolean))]
         .map(formIdentity),
       otherQuestions: [...document.querySelectorAll(OTHER_QUESTION)]
-        .filter(node => !containers.includes(node)).map(node => ({ id: node.id, text: text(node) }))
+        .filter(node => !containers.includes(node)).map(node => ({ id: node.id, evidence: questionText(node) }))
     });
     return { root, containers, questions, revision, page: location.href, cancelled: false };
   }
 
   function videoQuizContextAllowed() {
-    if (scope?.parentChapterCertified !== true || window === window.top || examContext()) return false;
+    if (!videoQuizEnabled() || scope?.parentChapterCertified !== true || window === window.top || examContext()) return false;
     try {
       const top = window.top;
-      if (top.location.origin !== location.origin ||
+      if (top.location.origin !== location.origin || top.__afkVideoQuizEnabled?.() === false ||
           top.__afkCoursePolicy?.isExcluded() === true) return false;
       // The live driver retains stops even when sessionStorage cannot write,
       // and observes risk/face prompts throughout the actual frame tree.
@@ -321,6 +319,10 @@
             /多端登录|异常学习|其它设备|账号.*下?线|账号在其他设备登录|帐号在其他设备登录|异地登录|登录已失效|请重新登录/.test(value);
         }));
     } catch { return false; }
+  }
+
+  function videoQuizEnabled() {
+    return !stopped && quizPreferenceReady && quizPreference && globalThis.__afkQuestionPolicy?.videoQuiz !== false;
   }
 
   function videoQuizRecord(records, original, remember = false) {
@@ -687,7 +689,9 @@
     return new Promise(resolve => {
       let done = false;
       const transportFailure = ["lectureStart", "lecturePoll"].includes(type) ?
-        { status: "hold", reason: "lecture_transport_unavailable", retryable: true } : { status: "hold" };
+        { status: "hold", reason: "lecture_transport_unavailable", retryable: true } :
+        ["solve", "poll"].includes(type) ?
+          { status: "hold", reason: "job_transport_unavailable", retryable: true } : { status: "hold" };
       const finish = result => {
         if (done) return;
         done = true;
@@ -700,7 +704,7 @@
           if (chrome.runtime.lastError) finish(transportFailure);
           else finish(response);
         });
-      } catch { finish({ status: "hold" }); }
+      } catch { finish(transportFailure); }
     });
   }
 
@@ -709,22 +713,32 @@
     if (original.kind === "videoQuiz" && globalThis.__afkVideoContext) {
       lecture = await videoTextForQuestion(original, question);
       if (!currentQuestion(original, question)) return { status: "hold" };
-      if (lecture?.status !== "ready") return { status: "hold", retryable: lecture?.retryable === true };
+      if (lecture?.status !== "ready") return { status: "hold", reason: lecture?.reason, retryable: lecture?.retryable === true };
     }
-    const deadline = Date.now() + SOLVE_TIMEOUT_MS;
+    let deadline = Date.now() + SOLVE_QUEUE_TIMEOUT_MS;
+    let running = false;
     const data = lecture ? { ...question.question, lecture_id: lecture.lecture_id } : question.question;
     let result = await rpc("solve", { page: original.page, question: data,
       ...(lecture ? { mediaSource: original.media.currentSrc || original.media.src } : {}) });
     const jobId = result.job_id;
+    if (result.phase === "queued" && currentQuestion(original, question)) publish({ state: "求解排队中" });
     while (result.status === "pending") {
       if (typeof jobId !== "string" || !currentQuestion(original, question)) return { status: "hold" };
+      if (!running && result.phase !== "queued") {
+        running = true;
+        deadline = Date.now() + SOLVE_TIMEOUT_MS;
+        publish({ state: "处理中" });
+      }
       const remaining = deadline - Date.now();
-      if (remaining <= 5000) return { status: "hold" };
+      if (remaining <= 5000) return { status: "hold", retryable: true };
       await sleep(5000);
-      if (!currentQuestion(original, question) || Date.now() >= deadline) return { status: "hold" };
+      if (!currentQuestion(original, question)) return { status: "hold" };
+      if (Date.now() >= deadline) return { status: "hold", retryable: true };
       result = await rpc("poll", { job_id: jobId }, Math.min(12000, deadline - Date.now()));
     }
-    return Date.now() < deadline ? { ...result, retryable: false } : { status: "hold" };
+    if (Date.now() >= deadline) return { status: "hold", retryable: true };
+    return { ...result, retryable: result.status === "hold" && result.retryable === true &&
+      JOB_RETRY_REASONS.has(result.reason) };
   }
 
   async function startVideoText(media, purpose = "prefetch") {
@@ -732,8 +746,9 @@
     const description = globalThis.__afkVideoContext?.describe(media);
     if (!description) return { status: "hold" };
     const key = JSON.stringify({ scope: scope.answerScope, page: location.href, media: description });
-    const prior = lectureRequests.get(media);
-    if (prior?.key === key && prior.promise) {
+    const saved = lectureRequests.get(media);
+    const prior = saved?.key === key && saved.generation === lifecycle ? saved : null;
+    if (prior?.promise) {
       if (purpose === "question") prior.requestedPurpose = "question";
       const result = await prior.promise;
       if (lectureRequests.get(media) !== prior) return { status: "hold" };
@@ -746,7 +761,7 @@
       }
       return result;
     }
-    const record = prior?.key === key ? prior : { key, requestedPurpose: purpose };
+    const record = prior || { key, generation: lifecycle, requestedPurpose: purpose };
     if (purpose === "question") record.requestedPurpose = "question";
     record.sentPurpose = record.requestedPurpose;
     const promise = rpc("lectureStart", { page: location.href, media: description,
@@ -776,10 +791,11 @@
       if (!currentQuestion(original, question)) return { status: "hold" };
       result = await rpc("lecturePoll", { lecture_id: result.lecture_id }, 15000);
     }
+    if (!currentQuestion(original, question) ||
+        JSON.stringify(globalThis.__afkVideoContext.describe(original.media)) !== signature) return { status: "hold" };
     publish({ videoTextProgress: result.status === "ready" ? 100 : null });
-    if (JSON.stringify(globalThis.__afkVideoContext.describe(original.media)) !== signature) return { status: "hold" };
     return { ...result, retryable: result.status === "hold" && result.retryable === true &&
-      ["lecture_transport_unavailable", "lecture_owner_lost"].includes(result.reason) };
+      LECTURE_RETRY_REASONS.has(result.reason) };
   }
 
   function playbackState() {
@@ -822,6 +838,7 @@
     const aiApproved = homework.reduce((sum, state) => sum + (state.aiApproved || 0), 0);
     const randomSelected = homework.reduce((sum, state) => sum + (state.randomSelected || 0), 0);
     const state = homework.find(item => item.state === "处理中")?.state ||
+      homework.find(item => item.state === "求解排队中")?.state ||
       homework.find(item => item.state === "待确认提交")?.state ||
       homework.find(item => item.hold > 0)?.state || homework[0]?.state || summary.state;
     const playback = states.some(item => item.playback === "播放中") ? "播放中" :
@@ -830,6 +847,10 @@
     const extraction = homework.find(item => Number.isFinite(item.videoTextProgress));
     const contextStatus = extraction ? `\n视频文字提取 ${Math.floor(extraction.videoTextProgress)}%` : "";
     panelText.textContent = `课程助手 · GPT 6.1 Sol / xhigh\n播放：${playback} · ${homework[0]?.bridge || bridgeState}\n${state}${contextStatus}\n题干和选项完全一致才跳过 AI\n已选 ${approved}/${total}（脚本 ${scriptApproved} / AI ${aiApproved} / 随堂随机 ${randomSelected}）· 保留 ${hold}`;
+    if (quizToggle) {
+      quizToggle.checked = videoQuizEnabled();
+      quizToggle.disabled = !quizPreferenceReady || globalThis.__afkQuestionPolicy?.videoQuiz === false;
+    }
   }
 
   function publish(next = {}) {
@@ -845,14 +866,17 @@
   }
 
   async function health() {
+    const generation = lifecycle;
     lastHealthCheck = Date.now();
-    const result = await rpc("health", {}, 38000);
+    const result = await rpc("health", {}, 15000);
+    if (generation !== lifecycle || stopped) return false;
     if (!result.scope && scope) scope = { ...scope, parentChapterCertified: false };
     if (result.scope) {
       scope = result.scope;
       if (panelText) {
         try {
           const records = await chrome.storage.local.get(null);
+          if (generation !== lifecycle || stopped) return false;
           for (const [key, value] of Object.entries(records)) {
             if (key.startsWith(`afk-course:${scope.tab}:`) && value?.updated) frameStates.set(key, value);
           }
@@ -860,27 +884,30 @@
       }
     }
     bridgeState = result.status === "ready" ? "就绪" :
-      result.status === "login_required" ? "需要登录" : "桥接未连接";
+      result.status === "login_required" ? "需要登录" :
+      result.status === "checking" ? "正在检查登录" : "桥接未连接";
     if (result.status === "ready" && globalThis.__afkVideoContext &&
         globalThis.__afkVideoQuizAdapter?.matchesPage() === true &&
-        globalThis.__afkQuestionPolicy?.videoQuiz !== false && videoQuizContextAllowed()) {
+        videoQuizContextAllowed()) {
       const media = [...document.querySelectorAll("video")].filter(visible);
       if (media.length === 1) void startVideoText(media[0]);
     }
     publish();
-    return ["ready", "login_required"].includes(result.status);
+    return ["ready", "checking", "login_required"].includes(result.status);
   }
 
   function randomVideoScopePage() {
     return window !== window.top &&
       globalThis.__afkVideoQuizAdapter?.matchesPage() === true &&
-      globalThis.__afkQuestionPolicy?.videoQuiz === true &&
+      videoQuizEnabled() &&
       globalThis.__afkQuestionPolicy?.videoQuizRandomSingleChoice === true;
   }
 
   async function videoQuizScope() {
+    const generation = lifecycle;
     lastHealthCheck = Date.now();
     const result = await rpc("videoQuizScope", {}, 5000);
+    if (generation !== lifecycle || stopped) return false;
     const next = result.scope;
     if (result.status !== "ready" || !next ||
         !Number.isInteger(next.tab) || next.tab < 0 ||
@@ -903,9 +930,9 @@
   async function run() {
     if (busy || stopped) return;
     const retryingVideoText = !!retryInputCleanup;
-    retryInputCleanup?.();
-    retryInputCleanup = null;
     if (globalThis.__afkCoursePolicy?.isExcluded() === true) {
+      retryInputCleanup?.();
+      retryInputCleanup = null;
       randomInputCleanup?.();
       randomInputCleanup = null;
       publish({ state: "当前课程已跳过", total: 0, approved: 0,
@@ -915,10 +942,12 @@
     }
     const original = snapshot();
     if (!original) {
+      retryInputCleanup?.();
+      retryInputCleanup = null;
       randomInputCleanup?.();
       randomInputCleanup = null;
       const waiting = globalThis.__afkQuestionPolicy?.chapterHomework === false ?
-        chapterDocument() ? "章节作业已暂停" : "等待视频随堂题" : "等待章节作业";
+        chapterDocument() ? "章节作业已暂停" : videoQuizEnabled() ? "等待视频随堂题" : "随堂题自动处理已暂停" : "等待章节作业";
       publish({ state: examContext() ? "此页面停用" : waiting, total: 0, kind: "chapter",
         approved: 0, scriptApproved: 0, aiApproved: 0, randomSelected: 0,
         hold: 0, quizBlocking: false,
@@ -928,12 +957,17 @@
     if (original.kind === "videoQuiz") publish({ kind: "videoQuiz", quizBlocking: true,
       total: original.containers.length });
     if (videoQuizRecord(manualVideoQuizzes, original)) {
+      retryInputCleanup?.();
+      retryInputCleanup = null;
       randomInputCleanup?.();
       randomInputCleanup = null;
       publish({ kind: "videoQuiz", state: "已手动接管，保留当前选择",
         total: original.containers.length, hold: original.containers.length });
       return;
     }
+    if (retryAfter?.revision === original.revision && Date.now() < retryAfter.at) return;
+    retryInputCleanup?.();
+    retryInputCleanup = null;
     const randomOnly = randomOnlyVideoQuiz(original);
     const randomRetry = randomRetryState(original);
     if (randomRetry.history && !randomRetry.allowed) {
@@ -964,6 +998,8 @@
       return;
     }
     busy = true;
+    const generation = lifecycle;
+    activeReview = original;
     randomInputCleanup?.();
     randomInputCleanup = null;
     const approvals = new Map();
@@ -983,6 +1019,7 @@
         scriptApproved: 0, aiApproved: 0, randomSelected: 0,
         hold: 0, submissionDeadline: 0 });
       if (!await (randomOnly ? videoQuizScope() : health())) {
+        if (generation !== lifecycle) return;
         publish({ state: randomOnly ? "随堂题作用域未确认" : bridgeState,
           hold: original.containers.length });
         return;
@@ -1028,6 +1065,7 @@
           } catch {
             result = { status: "hold" };
           }
+          if (generation !== lifecycle) return;
           retryVideoText ||= result.retryable === true;
           if (result.status === "approve" && fill(original, question, result.answer)) {
             approvals.set(question.container, { signature: question.signature, answer: [...result.answer] });
@@ -1048,6 +1086,7 @@
         if (randomOnly) {
           publish({ state: "提交已发出，等待随堂题判题结果" });
           const outcome = await submitRandomVideoQuiz(original, approvals, randomRetry.allowed);
+          if (generation !== lifecycle) return;
           randomSelected += outcome.retries;
           publish({ approved: approvals.size, scriptApproved, aiApproved,
             randomSelected, hold: held });
@@ -1075,7 +1114,9 @@
           if (original.kind !== "videoQuiz") attemptedPages.add(original.page);
           publish({ state: "提交已触发，等待页面结果", submissionDeadline });
           button.click();
-          if (await waitForSubmission(original, previousResults, submissionDeadline)) {
+          const submittedSuccessfully = await waitForSubmission(original, previousResults, submissionDeadline);
+          if (generation !== lifecycle) return;
+          if (submittedSuccessfully) {
             completedRevision = original.revision;
             publish({ state: original.kind === "videoQuiz" ? "视频弹题已关闭" : "提交已确认",
               submissionDeadline: 0, quizBlocking: false });
@@ -1087,10 +1128,12 @@
         }
         }
       } else {
-        publish({ state: "保留待检查" });
+        publish({ state: retryVideoText ? "暂时无法处理，稍后重试" : "保留待检查" });
       }
-      if (!retryVideoText) reviewedRevision = original.revision;
+      if (retryVideoText) retryAfter = { revision: original.revision, at: Date.now() + RETRY_DELAY_MS };
+      else reviewedRevision = original.revision;
     } catch {
+      if (generation !== lifecycle) return;
       publish({ state: "保留待检查", hold: original.containers.length - approvals.size, submissionDeadline: 0 });
       reviewedRevision = original.revision;
       retryVideoText = false;
@@ -1100,12 +1143,15 @@
         original.root.removeEventListener("change", touched, true);
       };
       // Keep trusted input ownership while lecture preparation or quiz feedback is pending.
-      if (original.kind === "videoQuiz" && retryVideoText && currentPage(original)) retryInputCleanup = cleanup;
-      else if (randomOnly && !original.cancelled && original.root.isConnected &&
-          completedRevision !== original.revision) randomInputCleanup = cleanup;
-      else cleanup();
-      busy = false;
-      if (retryAfterRandomFailure) queue();
+      if (generation === lifecycle) {
+        if (retryVideoText && currentPage(original)) retryInputCleanup = cleanup;
+        else if (randomOnly && !original.cancelled && original.root.isConnected &&
+            completedRevision !== original.revision) randomInputCleanup = cleanup;
+        else cleanup();
+        activeReview = null;
+        busy = false;
+        if (retryAfterRandomFailure) queue();
+      } else cleanup();
     }
   }
 
@@ -1114,17 +1160,46 @@
     queued = setTimeout(() => { queued = undefined; void run(); }, 600);
   }
 
+  let preferenceRevision = 0;
+  function setQuizPreference(value) {
+    preferenceRevision += 1;
+    quizPreference = value !== false;
+    quizPreferenceReady = true;
+    if (!videoQuizEnabled() && activeReview?.kind === "videoQuiz") activeReview.cancelled = true;
+    render();
+    queue();
+  }
+
   if (window === window.top) {
     const panel = document.createElement("div");
     panel.id = "afk-course-assistant-panel";
     const shadow = panel.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
-    style.textContent = ":host{position:fixed;right:12px;bottom:148px;z-index:2147483647;pointer-events:none}pre{margin:0;padding:12px 14px;max-width:360px;background:#182333;color:#fff;border:1px solid #536176;border-radius:8px;font:14px/1.6 system-ui,'Microsoft YaHei',sans-serif;white-space:pre-wrap;box-shadow:0 2px 12px #0003}";
+    style.textContent = ":host{position:fixed;right:12px;bottom:148px;z-index:2147483647;pointer-events:none;color:#fff;font:14px/1.6 system-ui,'Microsoft YaHei',sans-serif}section{padding:12px 14px;max-width:360px;background:#182333;border:1px solid #536176;border-radius:8px;box-shadow:0 2px 12px #0003}pre{margin:0;font:inherit;white-space:pre-wrap}label{display:inline-flex;align-items:center;gap:.35em;margin-top:.5em;pointer-events:auto;cursor:pointer}";
+    const box = document.createElement("section");
     panelText = document.createElement("pre");
-    shadow.append(style, panelText);
+    const toggleLabel = document.createElement("label");
+    quizToggle = document.createElement("input");
+    quizToggle.type = "checkbox";
+    toggleLabel.append(quizToggle, globalThis.__afkQuestionPolicy?.videoQuizRandomSingleChoice === true ?
+      "自动处理随堂题（含随机提交）" : "自动处理随堂题");
+    quizToggle.addEventListener("change", async event => {
+      if (!event.isTrusted) return;
+      const previous = quizPreference;
+      setQuizPreference(quizToggle.checked);
+      const revision = preferenceRevision;
+      try { await chrome.storage.local.set({ [VIDEO_QUIZ_ENABLED]: quizPreference }); }
+      catch { if (preferenceRevision === revision) setQuizPreference(previous); }
+    });
+    box.append(panelText, toggleLabel);
+    shadow.append(style, box);
     document.documentElement.append(panel);
-    chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== "local" || !scope) return;
+    globalThis.__afkVideoQuizEnabled = videoQuizEnabled;
+  }
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || stopped) return;
+    if (Object.hasOwn(changes, VIDEO_QUIZ_ENABLED)) setQuizPreference(changes[VIDEO_QUIZ_ENABLED].newValue);
+    if (panelText && scope) {
       for (const [key, change] of Object.entries(changes)) {
         if (key.startsWith(`afk-course:${scope.tab}:`)) {
           if (change.newValue) frameStates.set(key, change.newValue);
@@ -1132,23 +1207,50 @@
         }
       }
       render();
-    });
-  }
+    }
+  });
   const observer = new MutationObserver(queue);
   window.addEventListener("afk-course-exclusion", queue);
-  observer.observe(document.body || document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-  const timer = setInterval(() => {
-    publish();
-    if (!busy && Date.now() - lastHealthCheck >= 30000) {
-      busy = true;
-      void refreshPageAccess().finally(() => { busy = false; queue(); });
-    } else {
-      queue();
+
+  async function checkPageAccess(readPreference = false) {
+    const generation = lifecycle;
+    busy = true;
+    try {
+      if (readPreference) {
+        const revision = preferenceRevision;
+        let stored;
+        try { stored = await chrome.storage.local.get(VIDEO_QUIZ_ENABLED); }
+        catch { /* Wait for the next storage read before enabling quiz automation. */ }
+        if (generation !== lifecycle) return;
+        if (stored && revision === preferenceRevision) setQuizPreference(stored[VIDEO_QUIZ_ENABLED]);
+      }
+      await refreshPageAccess();
+    } finally {
+      if (generation === lifecycle) { busy = false; queue(); }
     }
-  }, 10000);
+  }
+
+  function startPage() {
+    stopped = false;
+    quizPreferenceReady = false;
+    observer.observe(document.body || document.documentElement,
+      { childList: true, subtree: true, attributes: true, characterData: true });
+    timer = setInterval(() => {
+      publish();
+      if (!busy && Date.now() - lastHealthCheck >= 30000) void checkPageAccess(!quizPreferenceReady);
+      else queue();
+    }, 10000);
+    render();
+    void checkPageAccess(true);
+  }
+
   for (const event of ["play", "pause", "ended"]) document.addEventListener(event, () => publish(), true);
   window.addEventListener("pagehide", () => {
     stopped = true;
+    lifecycle += 1;
+    busy = false;
+    if (activeReview) activeReview.cancelled = true;
+    activeReview = null;
     retryInputCleanup?.();
     retryInputCleanup = null;
     randomInputCleanup?.();
@@ -1159,13 +1261,19 @@
     }
     clearInterval(timer);
     clearTimeout(queued);
+    queued = undefined;
     clearTimeout(pendingReleaseTimer);
     observer.disconnect();
+    frameStates.clear();
+    summary = { state: "等待章节作业", approved: 0, scriptApproved: 0, aiApproved: 0,
+      randomSelected: 0, hold: 0, total: 0, submissionDeadline: 0 };
     if (scope) {
-      try { chrome.storage.local.remove(`afk-course:${scope.tab}:${scope.frame}`); } catch { /* Extension reloaded. */ }
+      try { void chrome.storage.local.remove(`afk-course:${scope.tab}:${scope.frame}`).catch(() => {}); }
+      catch { /* Extension reloaded. */ }
     }
-  }, { once: true });
-  render();
-  busy = true;
-  void refreshPageAccess().finally(() => { busy = false; queue(); });
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && stopped) startPage();
+  });
+  startPage();
 })();

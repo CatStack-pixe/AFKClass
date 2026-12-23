@@ -19,9 +19,11 @@ PUBLIC_FILES = (
     "playback.js",
     "playback_control.js",
     "question_policy.js",
+    "question_text.js",
     "video_context.js",
     "video_quiz.js",
 )
+PACKAGE_NOTICES = ("THIRD_PARTY_NOTICES.md",)
 
 
 CORE_VERSION = re.compile(r"^// @version\s+(\S+)\s*$", re.MULTILINE)
@@ -64,6 +66,7 @@ def main():
     if referenced != set(PUBLIC_FILES):
         raise ValueError("Manifest/imported scripts differ from the public-file allowlist")
     payload = {name: (EXTENSION / name).read_bytes() for name in PUBLIC_FILES}
+    payload.update({name: (ROOT / name).read_bytes() for name in PACKAGE_NOTICES})
     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in payload.items()}
     destination = ROOT / "dist"
     destination.mkdir(exist_ok=True)
@@ -76,7 +79,7 @@ def main():
             info.external_attr = 0o644 << 16
             archive.writestr(info, data)
     with zipfile.ZipFile(archive_path) as archive:
-        if set(archive.namelist()) != set(PUBLIC_FILES) or archive.testzip() is not None:
+        if set(archive.namelist()) != set(payload) or archive.testzip() is not None:
             raise ValueError("Archive verification failed")
         for name, expected in hashes.items():
             if hashlib.sha256(archive.read(name)).hexdigest() != expected:

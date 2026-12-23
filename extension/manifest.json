@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AFK Course Assistant",
-  "version": "0.3.37",
+  "version": "0.3.38",
   "description": "Course playback and chapter assistance with reviewed answers, AI and video OCR.",
   "permissions": [
     "storage",
@@ -23,6 +23,7 @@
       ],
       "js": [
         "question_policy.js",
+        "question_text.js",
         "course_preferences.js",
         "course_policy.js",
         "playback_control.js",

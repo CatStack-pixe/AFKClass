@@ -9,6 +9,8 @@ const { instrumented } = require("./test_content_video_quiz.js");
 function combined(options = {}) {
   let now = 100000, stopReason = null, parentDocument = new Document();
   const records = [], requests = [];
+  const intervals = new Map();
+  let timerId = 0;
   const controls = { ...options };
   const scope = { tab: 7, frame: 4, parentChapterCertified: true, answerScope: "course:123/chapter:789" };
   class Clock extends Date { static now() { return now; } }
@@ -25,6 +27,8 @@ function combined(options = {}) {
       }, fast ? 0 : delay);
     },
     clearTimeout,
+    setInterval(callback) { intervals.set(++timerId, callback); return timerId; },
+    clearInterval(id) { intervals.delete(id); },
     chrome: {
       runtime: {
         sendMessage(request, callback) {
@@ -44,12 +48,19 @@ function combined(options = {}) {
             });
           }
           controls.beforeReply?.(env);
-          callback(controls.answer || {
+          callback(controls.solverReply?.(request) || controls.answer || {
             status: "approve", answer: ["videoquiz-option-1"], source: "script"
           });
         }
       },
-      storage: { local: { set(record, callback) { records.push(record); callback?.(); } } }
+      storage: {
+        onChanged: { addListener() {} },
+        local: {
+          set(record, callback) { records.push(record); callback?.(); },
+          async get(key) { return { [key]: controls.videoQuizEnabled }; },
+          async remove() {}
+        }
+      }
     }
   });
   env.context.__afkQuestionPolicy = {
@@ -67,7 +78,9 @@ function combined(options = {}) {
   env.context.top = top; env.context.parent = top;
   if (options.videoContext) env.run(fs.readFileSync(
     path.join(__dirname, "../../extension/video_context.js"), "utf8"), "video_context.js");
-  env.run(instrumented, "content.js");
+  const content = options.lifecycle ? instrumented.replace("  return;\n  if (window === window.top)",
+    "  if (window === window.top)") : instrumented;
+  env.run(content, "content.js");
   env.context.__contentTest.setScope(scope);
   function closeOnSubmit(quiz) {
     let attempts = 0, error = null, invalidTarget = null;
@@ -107,7 +120,8 @@ function combined(options = {}) {
   }
   closeOnSubmit(env.quiz);
   return Object.assign(env, {
-    api: env.context.__contentTest, requests, records, controls,
+    api: env.context.__contentTest, requests, records, controls, intervals,
+    advance(ms = 15000) { now += ms; },
     stop() { stopReason = "userStopped"; },
     replaceParent() { parentDocument = new Document(); },
     next(stem = "合成测试：3 + 3 = 6。") {
@@ -118,6 +132,54 @@ function combined(options = {}) {
     }
   });
 }
+
+test("cached video documents restore automation once, using the current browser preference", async () => {
+  const env = combined({ lifecycle: true, randomVideoSingleChoice: true, videoQuizEnabled: false });
+  const page = (type, persisted = false) => env.context.dispatchEvent({ type, persisted });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    await settle();
+    await env.api.run();
+    assert.equal(env.quiz.submit.clicks, 0);
+    page("pagehide");
+    env.controls.videoQuizEnabled = true;
+    page("pageshow", false);
+    assert.equal(env.intervals.size, 0);
+    page("pageshow", true);
+    page("pageshow", true);
+    await settle();
+    await env.api.run();
+    assert.equal(env.intervals.size, 1);
+    assert.equal(env.quiz.submit.clicks, 1);
+  } finally { page("pagehide"); }
+});
+
+test("an unavailable answer cache is retried on the same pending page", async () => {
+  const env = combined({ answer: { status: "hold", reason: "script_cache_unavailable", retryable: true } });
+  await env.api.run();
+  assert.equal(env.quiz.submit.clicks, 0);
+  env.controls.answer = { status: "approve", source: "script", answer: ["videoquiz-option-1"] };
+  env.advance();
+  await env.api.run();
+  assert.equal(env.quiz.submit.clicks, 1);
+});
+
+test("a long queue wait preserves the running job's own solver budget", async () => {
+  let polls = 0;
+  const env = combined({ solverReply(request) {
+    if (request.type === "solve") return { status: "pending", phase: "queued", job_id: "fixture" };
+    polls += 1;
+    if (polls === 1) {
+      env.advance(750000);
+      return { status: "pending", phase: "running" };
+    }
+    env.advance(450000);
+    return { status: "approve", source: "ai", answer: ["videoquiz-option-1"] };
+  } });
+  await env.api.run();
+  assert.equal(polls, 2);
+  assert.equal(env.quiz.submit.clicks, 1);
+});
 
 function recoveringLecture(operation, failure) {
   let failed = false;
@@ -154,6 +216,8 @@ for (const operation of ["lectureStart", "lecturePoll"]) {
       const boundary = env.requests.length;
       const original = env.requests.find(item => item.type === "lectureStart");
       await env.api.run();
+      assert.equal(env.requests.length, boundary, "a transient failure has a retry delay");
+      env.advance();
       await env.api.run();
       const rebound = env.requests.slice(boundary).find(item => item.type === "lectureStart");
       assert.ok(rebound, "the next cycle must rebind lecture ownership for the untouched quiz");
@@ -200,8 +264,10 @@ test("a terminal lecture hold after rebinding ends the retry", async () => {
   await env.api.run();
   env.controls.lectureReply = (request, callback) =>
     callback({ status: "hold", reason: "coverage_incomplete" });
+  env.advance();
   await env.api.run();
   const boundary = env.requests.length;
+  env.advance();
   await env.api.run();
   await env.api.run();
   assert.equal(env.requests.length, boundary);
@@ -241,6 +307,7 @@ for (const change of ["stop", "source", "parent", "question", "excluded", "manua
         current.quiz.inputs[0].dispatchEvent({ type: "change", bubbles: true, isTrusted: true });
       }
     };
+    env.advance();
     await env.api.run();
     assert.equal(changed, true, "the retry must reach lecture rebinding before the guard changes");
     assert.equal(env.requests.filter(item => item.type === "solve").length, 0);
@@ -266,6 +333,7 @@ test("manual takeover survives a health interruption between lecture retry cycle
   const env = recoveringLecture("lecturePoll", "lastError");
   await env.api.run();
   env.controls.healthStatus = "unavailable";
+  env.advance();
   await env.api.run();
   env.quiz.inputs[0].checked = true;
   env.quiz.inputs[0].dispatchEvent({ type: "change", bubbles: true, isTrusted: true });
@@ -361,6 +429,7 @@ test("a video extraction that becomes ready after the wait limit can retry the u
   assert.equal(env.quiz.submit.clicks, 0);
   assert.equal(env.api.summary().quizBlocking, true);
   ready = true;
+  env.advance();
   await env.api.run();
   await env.api.run();
   assert.equal(env.requests.filter(item => item.type === "solve").length, 1);

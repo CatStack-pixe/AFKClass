@@ -44,15 +44,15 @@ Python 管理脚本仍可直接调用；批处理入口不额外安装软件，�
 | `extension/` | 从 `extension/` 复制的扩展副本，每次启动时刷新 |
 | `state/` | 预留的状态目录 |
 | `logs/` | `instances.log`（编排日志）与 `edge.log`（浏览器输出） |
-| `instance.json` | 进程号、进程创建标识、预留端口、启动时间和各目录路径 |
+| `instance.json` | 启动状态、Windows 进程组名称、进程号及创建标识、预留端口和各目录路径 |
 
 实例之间不共享任何路径。扩展副本不包含 `bridge-config.json`，因此共享检出目录里的令牌与端口不会进入任何实例。
 
 ## 进程识别与失败处理
 
-启动、停止和状态查询会核对进程创建标识及完整的 `--user-data-dir` 参数。进程号被其他 Edge 进程复用时，不会结束那个进程。查询失败时保留记录并报告错误；启动后保存记录失败时，会清理本次启动的浏览器。
+脚本先保存启动记录，再将 Edge 放入独立的 Windows Job Object。启动器异常退出后，`status` 和 `start` 可按完整的 `--user-data-dir` 找回实例，`stop` 可直接结束整个进程组。后台助手持有进程组的查询句柄，随最后一个浏览器进程退出。刷新扩展前会检查配置目录是否已有活动进程。
 
-停止时先处理子进程，失败则保留主进程和记录以便重试。启动与停止操作互斥；另一个入口正在操作时会报错，稍后重试即可。
+旧版已运行的实例以进程创建标识匹配身份，停止时再次扫描新出现的子进程。停止未完成会保留可核验的进程记录。启动与停止操作互斥。
 
 旧记录若缺少进程创建标识，且记录中的进程仍存在，会报告身份核验错误。先手动关闭对应实例，再从菜单启动，即可生成新记录。64 位 Edge 需要使用 64 位 Python 完成进程身份查询。
 
@@ -68,15 +68,9 @@ Python 管理脚本仍可直接调用；批处理入口不额外安装软件，�
 
 ## Edge 最大化与置顶
 
-启动后，脚本调用 `scripts/windows/edge-window.ps1`，按实例的 `--user-data-dir` 找到对应的 Edge 窗口，执行 `ShowWindow(SW_MAXIMIZE)` 和 `SetWindowPos(HWND_TOPMOST)`。窗口出现较慢时最多重试 30 秒。
+启动后，脚本向 `scripts/windows/edge-window.ps1` 传入已验证的浏览器进程号和创建时间。助手复核进程和窗口归属后执行最大化和置顶。窗口出现较慢时最多重试约 30 秒。
 
 这是尽力而为的步骤：找不到窗口、句柄失效或调用失败都只写入 `logs/instances.log` 并继续，不会中断启动或播放。助手脚本退出码：`0` 成功，`1` 未找到 Edge 进程或窗口，`2` 窗口句柄无效，`3` 调用失败。
-
-也可单独运行（路径需与启动时的 `--user-data-dir` 一致，使用绝对路径）：
-
-```console
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/edge-window.ps1 -UserDataDir C:/path/to/AFKClass/.instances/a/profile
-```
 
 多个实例同时置顶并最大化时，窗口会互相覆盖；可从任务栏切换窗口，或使用 `--no-window-fix` 启动。
 

@@ -67,7 +67,7 @@ console.log("# playback.js SHA256: " +
 // The simulated platform alone publishes completion, on a later clock tick.
 function multiVideoFixture({
   count = 4, lazy = false, reportDelay = 3, renderDelay = 6,
-  preview = false, directPreview = false, missingJob = false,
+  preview = false, directPreview = false, missingJob = false, unreadyFirst = false,
   moduleAttributes = {}, containerObjectId = null,
 } = {}) {
   const events = [];
@@ -97,8 +97,8 @@ function multiVideoFixture({
     const media = {
       ...template,
       tagName: isPreview ? "AUDIO" : "VIDEO",
-      currentSrc: `https://media.invalid/${id}.${isPreview ? "mp3" : "mp4"}`,
-      duration: 4,
+      currentSrc: unreadyFirst && index === 0 ? "" : `https://media.invalid/${id}.${isPreview ? "mp3" : "mp4"}`,
+      duration: unreadyFirst && index === 0 ? NaN : 4,
       paused: true,
       ended: false,
       error: null,
@@ -525,3 +525,25 @@ for (const [label, options] of [
     assert.equal(env.items[0].container.__afkSyntheticTaskId, undefined);
   });
 }
+
+test("an unidentified video does not block other tasks on the same card", () => {
+  const env = multiVideoFixture({ count: 2, missingJob: true });
+  const [unidentified, identified] = env.items;
+  identified.attrs.jobid = identified.id;
+  env.until(() => identified.plays > 0, "the identified video should start", 10);
+  assert.equal(unidentified.plays, 0);
+  for (let tick = 0; tick < 90; tick++) env.step();
+  assert.match(env.f.status, /平台未提供剩余视频或音频的任务编号/);
+  assert.equal(unidentified.plays, 0);
+});
+
+test("a later player waits for the first task's source", () => {
+  const env = multiVideoFixture({ count: 2, unreadyFirst: true });
+  const [first, second] = env.items;
+  for (let tick = 0; tick < 8; tick++) env.step();
+  assert.equal(first.plays + second.plays, 0);
+  first.media.currentSrc = `https://media.invalid/${first.id}.mp4`;
+  first.media.duration = 4;
+  env.until(() => first.plays > 0, "the first task should start once its source is ready", 10);
+  assert.equal(second.plays, 0);
+});
