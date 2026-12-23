@@ -6,6 +6,10 @@
 
 ## 安装
 
+### 直接下载
+
+发布的扩展包会列在 [GitHub Releases](https://github.com/CatStack-pixe/AFKClass/releases)。目前仓库尚无发布包，请按下方步骤从源码安装。
+
 1. 下载仓库，或克隆到本地。
 2. 在浏览器扩展管理页启用开发者模式，选择“加载已解压的扩展”。
 3. 选择仓库里的 `extension/` 目录。
